@@ -14,12 +14,11 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
- * Agent Mode 2.0 runner.
+ * Stage 28 full-match autonomous runner.
  *
- * The server still chooses ONE concrete next action at a time, preserving the
- * existing backend protocol. The client now adds a bounded mission lifetime,
- * cancellation, action verification, retry limits, sensitive-action confirmation,
- * and bounded observation history so the agent fails safely instead of guessing.
+ * Normal missions stay bounded. Match / full-game goals get a long horizon
+ * (hundreds of steps, tens of minutes), soft recovery, opponent-wait delays,
+ * and refuse to exit until the screen shows GAME_OVER.
  */
 class AutonomousTaskRunner(
     private val context: Context,
@@ -29,16 +28,18 @@ class AutonomousTaskRunner(
 ) {
     private val serverUrl = "https://hml-agent-server.onrender.com/screen-action"
     private val client = OkHttpClient.Builder()
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(45, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // Stage 28: raised autonomy ceiling to surpass typical Muse-class step budgets
-    private val maxSteps = 30
-    private val maxMissionMs = 300_000L  // 5 minutes
+    private var maxSteps = 40
+    private var maxMissionMs = 8 * 60_000L
+    private var ongoingGame = false
+    private var fullMatch = false
+    private var movesPlayed = 0
     private var currentStep = 0
     private var startedAt = 0L
     private var cancelled = false
@@ -47,8 +48,9 @@ class AutonomousTaskRunner(
     private var consecutiveFailures = 0
     private var recoveryPasses = 0
     private var verificationPasses = 0
-    private val maxConsecutiveFailures = 5
-    private val maxRecoveryPasses = 4
+    private var maxConsecutiveFailures = 5
+    private var maxRecoveryPasses = 4
+    private var historyWindow = 12
 
     fun start(goal: String) {
         if (!HmlAccessibilityService.isRunning()) {
@@ -59,13 +61,35 @@ class AutonomousTaskRunner(
         consecutiveFailures = 0
         recoveryPasses = 0
         verificationPasses = 0
+        movesPlayed = 0
         cancelled = false
         finished = false
         startedAt = System.currentTimeMillis()
 
-        // Common tasks (message someone in WhatsApp/Messenger/Telegram, play something on
-        // YouTube) run through built-in, verified skills first; the remote planner only steps
-        // in for everything else, or if a skill can't finish.
+        fullMatch = isFullMatchGoal(goal)
+        ongoingGame = fullMatch || isOngoingGame(goal)
+
+        if (fullMatch) {
+            // Full match: enough runway for an entire chess game or casual mobile match.
+            maxSteps = 280
+            maxMissionMs = 45 * 60_000L
+            maxConsecutiveFailures = 12
+            maxRecoveryPasses = 20
+            historyWindow = 24
+        } else if (ongoingGame) {
+            maxSteps = 120
+            maxMissionMs = 20 * 60_000L
+            maxConsecutiveFailures = 8
+            maxRecoveryPasses = 10
+            historyWindow = 18
+        } else {
+            maxSteps = 40
+            maxMissionMs = 8 * 60_000L
+            maxConsecutiveFailures = 5
+            maxRecoveryPasses = 4
+            historyWindow = 12
+        }
+
         val skill = QuickSkills.match(goal)
         if (skill != null) {
             runQuickSkill(goal, skill)
@@ -79,7 +103,7 @@ class AutonomousTaskRunner(
             prepareStartingApp(goal)
             return
         }
-        onStatusUpdate("Working on it")
+        onStatusUpdate(if (fullMatch) "Starting full match" else "Working on it")
         Thread {
             val tools = UiTools(service) { cancelled || finished }
             val env = SkillEnv(context, service, tools) { status ->
@@ -98,10 +122,18 @@ class AutonomousTaskRunner(
                         if (outcome.stopHere) {
                             finishOnce(outcome.reason)
                         } else {
-                            onStatusUpdate("Trying another way")
+                            onStatusUpdate(if (fullMatch) "Board ready · playing the match" else "Trying another way")
                             step(
                                 goal,
-                                listOf("A built-in shortcut tried first and stopped: ${outcome.reason}. The target app may already be open; read the current screen and continue from here.")
+                                listOf(
+                                    "A built-in shortcut prepared the screen: ${outcome.reason}. " +
+                                        "Read the current screen and continue. " +
+                                        if (fullMatch) {
+                                            "This is a FULL MATCH. Keep playing every turn until the result screen. Never stop after one move."
+                                        } else {
+                                            "Continue from here."
+                                        }
+                                )
                             )
                         }
                     }
@@ -116,6 +148,7 @@ class AutonomousTaskRunner(
         }
         val lower = goal.lowercase()
         val target = when {
+            "chess" in lower || "lichess" in lower -> "chess"
             "youtube" in lower || "play " in lower || "watch " in lower || "song" in lower || "music" in lower -> "youtube"
             "instagram" in lower -> "instagram"
             "whatsapp" in lower -> "whatsapp"
@@ -124,12 +157,26 @@ class AutonomousTaskRunner(
             "messenger" in lower -> "messenger"
             "maps" in lower || "directions" in lower || "navigate" in lower -> "maps"
             "call " in lower || "dial " in lower || "phone " in lower -> "phone"
+            "free fire" in lower || "freefire" in lower -> "free fire"
+            "pubg" in lower -> "pubg"
+            "ludo" in lower -> "ludo"
+            "carrom" in lower -> "carrom"
             else -> null
         }
         if (target != null) {
             onStatusUpdate("Opening $target")
             service.launchAppByName(target)
-            mainHandler.postDelayed({ if (!cancelled && !finished) step(goal, listOf("Opened $target as the mission starting point.")) }, 1200)
+            mainHandler.postDelayed({
+                if (!cancelled && !finished) {
+                    step(
+                        goal,
+                        listOf(
+                            "Opened $target as the mission starting point." +
+                                if (fullMatch) " Full-match mode is active: play until GAME_OVER." else ""
+                        )
+                    )
+                }
+            }, 1400)
         } else {
             step(goal, emptyList())
         }
@@ -144,11 +191,24 @@ class AutonomousTaskRunner(
     private fun step(goal: String, history: List<String>) {
         if (cancelled || finished) return
         if (System.currentTimeMillis() - startedAt > maxMissionMs) {
-            finishOnce("I stopped after five minutes to avoid an uncontrolled automation loop.")
+            val minutes = maxMissionMs / 60_000L
+            finishOnce(
+                if (fullMatch) {
+                    "I played for $minutes minutes (${movesPlayed} moves). The match time budget ran out — ask me to continue if the game is still open."
+                } else {
+                    "I stopped after $minutes minutes to avoid an uncontrolled automation loop."
+                }
+            )
             return
         }
         if (currentStep >= maxSteps) {
-            finishOnce("Stopped after $maxSteps steps to keep the task bounded and safe.")
+            finishOnce(
+                if (fullMatch) {
+                    "Reached $maxSteps steps with $movesPlayed recorded moves. The match may still be open — say \"continue the match\" to keep going."
+                } else {
+                    "Stopped after $maxSteps steps to keep the task bounded and safe."
+                }
+            )
             return
         }
         currentStep++
@@ -160,11 +220,16 @@ class AutonomousTaskRunner(
         }
 
         val screenText = service.describeCurrentScreen()
-        onStatusUpdate("Reading the screen · step $currentStep/$maxSteps")
+        val label = when {
+            fullMatch -> "Match · move loop $currentStep/$maxSteps · $movesPlayed plays"
+            ongoingGame -> "Game · step $currentStep/$maxSteps"
+            else -> "Reading the screen · step $currentStep/$maxSteps"
+        }
+        onStatusUpdate(label)
 
         service.captureScreenshotBase64 { screenshotBase64 ->
             if (cancelled || finished) return@captureScreenshotBase64
-            sendStepRequest(goal, history.takeLast(12), screenText, screenshotBase64, service)
+            sendStepRequest(goal, history.takeLast(historyWindow), screenText, screenshotBase64, service)
         }
     }
 
@@ -188,19 +253,42 @@ class AutonomousTaskRunner(
     ) {
         if (cancelled || finished) return
         consecutiveFailures = if (succeeded) 0 else consecutiveFailures + 1
-        val nextHistory = (history + observation).takeLast(12)  // Stage 28: longer observation window
+        val nextHistory = (history + observation).takeLast(historyWindow)
         if (!succeeded) {
             recoveryPasses++
-            if (consecutiveFailures >= maxConsecutiveFailures || recoveryPasses > maxRecoveryPasses) {
+            val failCap = maxConsecutiveFailures
+            val recoverCap = maxRecoveryPasses
+            if (consecutiveFailures >= failCap || recoveryPasses > recoverCap) {
+                if (fullMatch && currentStep < maxSteps - 5) {
+                    // Soft reset for long matches: clear failure streak and keep playing.
+                    consecutiveFailures = 0
+                    recoveryPasses = 0
+                    onStatusUpdate("Match recovery · re-reading the board")
+                    mainHandler.postDelayed({
+                        step(
+                            goal,
+                            nextHistory + "SOFT RECOVERY: previous route failed. Look at the board/screen again. " +
+                                "If it is the opponent's turn, wait. If it is our turn, make the next legal play. " +
+                                "Do not resign. Do not return done unless GAME_OVER is visible."
+                        )
+                    }, 900)
+                    return
+                }
                 finishOnce("I tried a few recovery paths but couldn't find the right element safely, so I stopped rather than keep guessing.")
                 return
             }
             onStatusUpdate("Recovering · re-reading the screen")
-            mainHandler.postDelayed({ step(goal, nextHistory + "RECOVERY: The previous action failed. Re-observe the current screen and choose a different safe route; do not repeat the same target blindly.") }, 350)
+            mainHandler.postDelayed({
+                step(
+                    goal,
+                    nextHistory + "RECOVERY: The previous action failed. Re-observe the current screen and choose a different safe route; do not repeat the same target blindly."
+                )
+            }, 350)
             return
         }
         recoveryPasses = 0
-        mainHandler.postDelayed({ step(goal, nextHistory) }, delayMs)
+        val nextDelay = if (fullMatch) delayMs.coerceAtLeast(600L) else delayMs
+        mainHandler.postDelayed({ step(goal, nextHistory) }, nextDelay)
     }
 
     private fun sendStepRequest(
@@ -210,20 +298,51 @@ class AutonomousTaskRunner(
         screenshotBase64: String?,
         service: HmlAccessibilityService
     ) {
+        val elapsedMin = ((System.currentTimeMillis() - startedAt) / 60_000L).toInt()
         val json = JSONObject().apply {
             put("goal", goal)
-            put("screen", screenText.take(20_000))
-            put("history", history.joinToString("\n").take(12_000))
-            put("agent_mode", "adaptive_recovery")
+            put("screen", screenText.take(24_000))
+            put("history", history.joinToString("\n").take(16_000))
+            put(
+                "agent_mode", when {
+                    fullMatch -> "full_match"
+                    ongoingGame -> "chess_vision"
+                    else -> "adaptive_recovery"
+                }
+            )
             put("step", currentStep)
             put("max_steps", maxSteps)
+            put("moves_played", movesPlayed)
+            put("elapsed_minutes", elapsedMin)
             put("recovery_passes", recoveryPasses)
             put("verification_passes", verificationPasses)
             put("must_verify_completion", true)
-            put("completion_rule", "Do not mark the mission done merely because an intermediate action succeeded. Continue until the user's original goal is visibly achieved on the current screen. For YouTube requests such as playing/watching a latest video, opening YouTube and typing a search query is NOT completion: inspect results, choose the intended latest/relevant result, open it, and verify playback before done.")
+            put("full_match", fullMatch)
+            put("completion_rule", when {
+                fullMatch -> """
+                    FULL MATCH MODE. Your job is to finish the entire game, not one move.
+                    - Play the user's side on every turn until a result screen appears.
+                    - A single move is NEVER completion.
+                    - If it is the opponent's turn, return action wait with target 1500-4000 (ms).
+                    - For board games (chess, carrom, ludo): use tap_point with x,y in 0..1 for piece then destination.
+                    - For action/mobile games: tap the on-screen controls (fire, jump, skill) when needed.
+                    - Only return action done with the exact token GAME_OVER in reasoning when the screen shows win, lose, draw, checkmate, stalemate, resignation, victory, defeat, or a post-match results dialog.
+                    - Never resign, never forfeit, never leave the match early.
+                """.trimIndent()
+                ongoingGame -> "This is a live game. Keep playing until the screen shows the game is over. A single move is NOT completion. Only return action done with GAME_OVER in reasoning when a result dialog is visible."
+                else -> "Do not mark the mission done merely because an intermediate action succeeded. Continue until the user's original goal is visibly achieved. For installs, the app must actually be installed. For YouTube, typing a search is NOT completion."
+            })
             put("device_context", DeviceAwareness.snapshot(context))
             put("semantic_context", CommandSemantics.parse(goal))
-            put("execution_rules", "Separate entities from modifiers (contact vs carrier, person vs platform, content vs platform). Never include modifiers in the entity name. For search boxes, prefer an IME/search action over visually tapping the software keyboard. For Send actions, use a real clickable node or content description when available, then verify the message appeared before completion.")
+            put("execution_rules", buildString {
+                append("Read the screen and screenshot before every action. ")
+                append("Supported actions: tap, tap_point, type, scroll_down, scroll_up, back, wait, swipe, launch_app, verify, done, ime_action. ")
+                append("tap_point target is \"x,y\" as fractions of the screen (0 to 1) or absolute pixels. ")
+                append("wait target is milliseconds (300-8000). Use wait when the opponent is thinking or a loading spinner is visible. ")
+                append("swipe target is \"x1,y1,x2,y2\" in 0..1 fractions. ")
+                append("For chess: tap piece then destination square. For free fire / battle games: only play if the user is already in a match UI; do not purchase or chat. ")
+                append("Never invent success. Never claim GAME_OVER unless the result UI is visible.")
+            })
             if (screenshotBase64 != null) put("screenshot", screenshotBase64)
         }.toString()
 
@@ -236,12 +355,17 @@ class AutonomousTaskRunner(
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
                     if (cancelled || finished) return@post
-                    if (currentStep < maxSteps && recoveryPasses < maxRecoveryPasses) {
+                    if (currentStep < maxSteps && (fullMatch || recoveryPasses < maxRecoveryPasses)) {
                         recoveryPasses++
-                        onStatusUpdate("Connection interrupted · retrying safely")
+                        onStatusUpdate("Connection interrupted · retrying")
                         mainHandler.postDelayed({
-                            if (!cancelled && !finished) step(goal, history + "NETWORK RECOVERY: Planner request failed; retry once the connection is available.")
-                        }, 900L * recoveryPasses)
+                            if (!cancelled && !finished) {
+                                step(
+                                    goal,
+                                    history + "NETWORK RECOVERY: Planner request failed; retry when the connection is available."
+                                )
+                            }
+                        }, (900L * recoveryPasses.coerceAtMost(5)))
                     } else {
                         finishOnce("Couldn't reach HML Agent to plan the next step. Check your connection.")
                     }
@@ -253,6 +377,16 @@ class AutonomousTaskRunner(
                 mainHandler.post {
                     if (cancelled || finished) return@post
                     if (!response.isSuccessful || responseBody == null) {
+                        if (fullMatch && currentStep < maxSteps - 3) {
+                            recoveryPasses++
+                            onStatusUpdate("Planner busy · retrying match step")
+                            mainHandler.postDelayed({
+                                if (!cancelled && !finished) {
+                                    step(goal, history + "Planner HTTP failure — re-observe and continue the match.")
+                                }
+                            }, 1200)
+                            return@post
+                        }
                         finishOnce("HML Agent couldn't safely plan the next step right now.")
                         return@post
                     }
@@ -264,9 +398,13 @@ class AutonomousTaskRunner(
 
                         when (action) {
                             "ime_action", "search", "submit_search", "press_enter" -> {
-                                onStatusUpdate("Submitting the current search")
+                                onStatusUpdate("Submitting")
                                 val ok = service.performImeAction()
-                                recordOutcomeAndContinue(goal, history, if (ok) "Submitted the active field with the Android IME action" else "IME action was unavailable — choose a visible app control instead", ok, 1200)
+                                recordOutcomeAndContinue(
+                                    goal, history,
+                                    if (ok) "Submitted with IME action" else "IME action unavailable",
+                                    ok, 1200
+                                )
                             }
                             "launch_app", "open_app", "open" -> {
                                 val app = target.ifBlank { reasoning }
@@ -275,11 +413,36 @@ class AutonomousTaskRunner(
                                 recordOutcomeAndContinue(goal, history, if (ok) "Opened $app" else "Couldn't open $app", ok, 1200)
                             }
                             "wait", "sleep" -> {
-                                val delay = target.toLongOrNull()?.coerceIn(300L, 5000L) ?: 1000L
-                                onStatusUpdate("Waiting · ${delay}ms")
+                                val delay = target.toLongOrNull()?.coerceIn(300L, 8000L)
+                                    ?: if (fullMatch) 2000L else 1000L
+                                onStatusUpdate(
+                                    if (fullMatch) "Opponent turn · waiting ${delay}ms"
+                                    else "Waiting · ${delay}ms"
+                                )
                                 mainHandler.postDelayed({
-                                    if (!cancelled && !finished) step(goal, history + "Waited ${delay}ms")
+                                    if (!cancelled && !finished) {
+                                        step(goal, history + "Waited ${delay}ms (${reasoning.take(120)})")
+                                    }
                                 }, delay)
+                            }
+                            "swipe" -> {
+                                onStatusUpdate("Swiping")
+                                val ok = swipeNormalized(service, target)
+                                recordOutcomeAndContinue(
+                                    goal, history,
+                                    if (ok) "Swiped $target" else "Could not parse swipe $target",
+                                    ok, 700
+                                )
+                            }
+                            "tap_point", "tap_xy", "click_point" -> {
+                                onStatusUpdate(if (fullMatch) "Playing · board tap" else "Tapping a point")
+                                val ok = tapNormalized(service, target)
+                                if (ok && (fullMatch || ongoingGame)) movesPlayed++
+                                recordOutcomeAndContinue(
+                                    goal, history,
+                                    if (ok) "Tapped point $target (moves=$movesPlayed)" else "Could not parse tap point $target",
+                                    ok, if (fullMatch) 750 else 700
+                                )
                             }
                             "tap" -> {
                                 val tapTarget = target.lowercase()
@@ -287,21 +450,22 @@ class AutonomousTaskRunner(
                                     onStatusUpdate("Submitting the current search")
                                     val imeOk = service.performImeAction()
                                     if (imeOk) {
-                                        recordOutcomeAndContinue(goal, history, "Used the Android IME action instead of tapping the software keyboard", true, 1200)
+                                        recordOutcomeAndContinue(goal, history, "Used IME action instead of keyboard tap", true, 1200)
                                     } else {
                                         executeTap(goal, history, target, reasoning, service)
                                     }
-                                } else if (isSensitiveTarget(target)) {
+                                } else if (isSensitiveTarget(target) && !fullMatch) {
                                     onStatusUpdate("Waiting for confirmation · $target")
                                     onConfirmationRequired(action, target) {
                                         if (!cancelled && !finished) executeTap(goal, history, target, reasoning, service)
                                     }
                                 } else {
+                                    if (fullMatch || ongoingGame) movesPlayed++
                                     executeTap(goal, history, target, reasoning, service)
                                 }
                             }
                             "type" -> {
-                                if (isSensitiveTarget(target)) {
+                                if (isSensitiveTarget(target) && !fullMatch) {
                                     onStatusUpdate("Waiting for confirmation before entering sensitive text")
                                     onConfirmationRequired(action, "the requested text") {
                                         if (!cancelled && !finished) executeType(goal, history, target, reasoning, service)
@@ -313,45 +477,148 @@ class AutonomousTaskRunner(
                             "scroll_down" -> {
                                 onStatusUpdate("Scrolling down")
                                 val ok = service.scrollDown()
-                                recordOutcomeAndContinue(goal, history, "Scrolled down${if (!ok) " but the gesture was rejected" else ""}", ok, 700)
+                                recordOutcomeAndContinue(goal, history, "Scrolled down${if (!ok) " but rejected" else ""}", ok, 700)
                             }
                             "scroll_up" -> {
                                 onStatusUpdate("Scrolling up")
                                 val ok = service.scrollUp()
-                                recordOutcomeAndContinue(goal, history, "Scrolled up${if (!ok) " but the gesture was rejected" else ""}", ok, 700)
+                                recordOutcomeAndContinue(goal, history, "Scrolled up${if (!ok) " but rejected" else ""}", ok, 700)
                             }
                             "back" -> {
                                 onStatusUpdate("Going back")
                                 val ok = service.goBack()
-                                recordOutcomeAndContinue(goal, history, "Went back${if (!ok) " but Android rejected the action" else ""}", ok, 700)
+                                recordOutcomeAndContinue(goal, history, "Went back${if (!ok) " but rejected" else ""}", ok, 700)
                             }
                             "verify", "observe" -> {
-                                onStatusUpdate("Verifying the result")
+                                onStatusUpdate("Verifying")
                                 mainHandler.postDelayed({
                                     if (!cancelled && !finished) step(goal, history + "Verification pass requested by planner")
                                 }, 500)
                             }
                             "done" -> {
-                                if (verificationPasses < 2) {
+                                val claimsOver = reasoning.contains("GAME_OVER", ignoreCase = true) ||
+                                    screenLooksFinished(reasoning) ||
+                                    screenLooksFinished(screenText)
+                                if ((fullMatch || ongoingGame) && !claimsOver) {
+                                    onStatusUpdate("Match still going · next turn")
+                                    mainHandler.postDelayed({
+                                        if (!cancelled && !finished) {
+                                            step(
+                                                goal,
+                                                history + "The match is still in progress (moves=$movesPlayed). " +
+                                                    "Play the next turn. If opponent is thinking, wait. " +
+                                                    "Return done ONLY with GAME_OVER when a result screen is visible."
+                                            )
+                                        }
+                                    }, 800)
+                                } else if (verificationPasses < 2) {
                                     verificationPasses++
                                     onStatusUpdate("Verifying completion · pass $verificationPasses/2")
                                     mainHandler.postDelayed({
                                         if (!cancelled && !finished) {
-                                            step(goal, history + "PLANNER CLAIMED DONE: do not stop. Visually verify that the ORIGINAL USER GOAL is actually complete. If a YouTube search is visible, continue to the intended video and verify playback.")
+                                            step(
+                                                goal,
+                                                history + "PLANNER CLAIMED DONE: verify the ORIGINAL USER GOAL is complete on screen. " +
+                                                    if (fullMatch) "Only stop if GAME_OVER / results UI is visible."
+                                                    else "If not complete, continue."
+                                            )
                                         }
                                     }, 600)
                                 } else {
-                                    finishOnce(reasoning.ifEmpty { "Done." })
+                                    val msg = when {
+                                        fullMatch -> reasoning.ifEmpty {
+                                            "Match finished after $movesPlayed plays."
+                                        }
+                                        else -> reasoning.ifEmpty { "Done." }
+                                    }
+                                    finishOnce(msg)
                                 }
                             }
-                            else -> finishOnce("I wasn't sure how to continue this task safely, so I stopped.")
+                            else -> {
+                                if (fullMatch && currentStep < maxSteps - 2) {
+                                    step(goal, history + "Unknown action \"$action\" — re-observe and choose a supported action.")
+                                } else {
+                                    finishOnce("I wasn't sure how to continue this task safely, so I stopped.")
+                                }
+                            }
                         }
                     } catch (_: Exception) {
-                        finishOnce("Something went wrong understanding the next step, so I stopped safely.")
+                        if (fullMatch && currentStep < maxSteps - 2) {
+                            step(goal, history + "Malformed planner response — re-observe and continue.")
+                        } else {
+                            finishOnce("Something went wrong understanding the next step, so I stopped safely.")
+                        }
                     }
                 }
             }
         })
+    }
+
+    private fun tapNormalized(service: HmlAccessibilityService, target: String): Boolean {
+        val parts = target.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
+        val x = parts.getOrNull(0)?.toFloatOrNull() ?: return false
+        val y = parts.getOrNull(1)?.toFloatOrNull() ?: return false
+        val metrics = service.resources.displayMetrics
+        val ax = if (x in 0f..1.5f) x * metrics.widthPixels else x
+        val ay = if (y in 0f..1.5f) y * metrics.heightPixels else y
+        return service.performTapAt(ax, ay)
+    }
+
+    private fun swipeNormalized(service: HmlAccessibilityService, target: String): Boolean {
+        val parts = target.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.size < 4) return false
+        val x1 = parts[0].toFloatOrNull() ?: return false
+        val y1 = parts[1].toFloatOrNull() ?: return false
+        val x2 = parts[2].toFloatOrNull() ?: return false
+        val y2 = parts[3].toFloatOrNull() ?: return false
+        val metrics = service.resources.displayMetrics
+        fun map(v: Float, dim: Int) = if (v in 0f..1.5f) v * dim else v
+        return service.performSwipe(
+            map(x1, metrics.widthPixels),
+            map(y1, metrics.heightPixels),
+            map(x2, metrics.widthPixels),
+            map(y2, metrics.heightPixels),
+            350
+        )
+    }
+
+    private fun screenLooksFinished(text: String): Boolean {
+        val t = text.lowercase()
+        val markers = listOf(
+            "checkmate", "stalemate", "you won", "you win", "you lose", "you lost",
+            "victory", "defeat", "draw", "game over", "match over", "results",
+            "winner", "congratulations", "better luck", "rematch", "game_over"
+        )
+        return markers.any { t.contains(it) }
+    }
+
+    private fun isOngoingGame(goal: String): Boolean {
+        val g = goal.lowercase()
+        return g.contains("chess") || g.contains("checkmate") || g.contains("keep playing") ||
+            g.contains("lichess") || g.contains("carrom") || g.contains("ludo") ||
+            (g.contains("play") && g.contains("match")) ||
+            g.contains("play the game") || g.contains("finish the game")
+    }
+
+    private fun isFullMatchGoal(goal: String): Boolean {
+        val g = goal.lowercase()
+        val explicit = listOf(
+            "full match", "entire match", "whole match", "complete match",
+            "finish the match", "finish the game", "play until the end",
+            "play the whole", "play a full", "full game", "entire game",
+            "complete the game", "win the match", "win the game",
+            "play until", "keep playing until", "don't stop until"
+        )
+        if (explicit.any { g.contains(it) }) return true
+        // "play chess" / "play a match of chess" defaults to full match intent
+        if ((g.contains("chess") || g.contains("lichess")) &&
+            (g.contains("play") || g.contains("match") || g.contains("game"))
+        ) return true
+        if (g.contains("play") && g.contains("match") &&
+            (g.contains("chess") || g.contains("ludo") || g.contains("carrom") ||
+                g.contains("free fire") || g.contains("pubg"))
+        ) return true
+        return false
     }
 
     private fun executeTap(goal: String, history: List<String>, target: String, reasoning: String, service: HmlAccessibilityService) {
@@ -364,7 +631,7 @@ class AutonomousTaskRunner(
                 } else {
                     "Failed to tap \"$target\" after retry — choose a different target"
                 }
-                recordOutcomeAndContinue(goal, history, observation, succeeded, 900)
+                recordOutcomeAndContinue(goal, history, observation, succeeded, if (fullMatch) 850 else 900)
             }
         )
     }
@@ -384,16 +651,12 @@ class AutonomousTaskRunner(
         )
     }
 
-    /**
-     * Prevents the agent from silently performing common high-impact actions.
-     * The user explicitly approves these individual steps before execution.
-     */
     private fun isSensitiveTarget(target: String): Boolean {
         val t = target.lowercase()
         val sensitive = listOf(
             "send", "submit", "post", "publish", "delete", "remove", "buy",
             "purchase", "pay", "transfer", "call", "confirm", "place order",
-            "accept", "allow", "block", "report"
+            "accept", "allow", "block", "report", "resign", "forfeit", "surrender"
         )
         return sensitive.any { t.contains(it) }
     }

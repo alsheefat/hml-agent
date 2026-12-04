@@ -18,6 +18,7 @@ import com.google.android.gms.auth.api.signin.GoogleSignInClient
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
 import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.Scope
 
 /**
  * Google, Facebook, and "Sign in Later" are all available on this screen.
@@ -45,7 +46,11 @@ class LoginActivity : AppCompatActivity() {
         val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
         try {
             val account = task.getResult(ApiException::class.java)
-            onLoginSuccess(account.displayName ?: "Google user", account.email ?: "Signed in with Google")
+            onLoginSuccess(
+                account.displayName ?: "Google user",
+                account.email ?: "Signed in with Google",
+                account.email
+            )
         } catch (e: ApiException) {
             showProgress(false)
             // 12501 = the user just backed out of the Google picker — not an error worth a toast.
@@ -80,6 +85,8 @@ class LoginActivity : AppCompatActivity() {
         val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
             .requestIdToken(getString(R.string.default_web_client_id))
             .requestEmail()
+            // Private Drive app-data folder. This is what brings chats back after reinstall.
+            .requestScopes(Scope("https://www.googleapis.com/auth/drive.appdata"))
             .build()
         googleSignInClient = GoogleSignIn.getClient(this, gso)
 
@@ -147,8 +154,8 @@ class LoginActivity : AppCompatActivity() {
         callbackManager?.onActivityResult(requestCode, resultCode, data)
     }
 
-    private fun onLoginSuccess(name: String, subtitle: String) {
-        SessionManager.saveSession(this, name, subtitle)
+    private fun onLoginSuccess(name: String, subtitle: String, email: String? = null) {
+        SessionManager.saveSession(this, name, subtitle, email)
         goToMain()
     }
 

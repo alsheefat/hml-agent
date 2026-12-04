@@ -6,11 +6,12 @@ import android.content.Context
 object SessionManager {
     private const val PREFS = "hml_agent_session"
 
-    fun saveSession(context: Context, name: String, subtitle: String) {
+    fun saveSession(context: Context, name: String, subtitle: String, email: String? = null) {
         prefs(context).edit()
             .putBoolean("logged_in", true)
             .putString("name", name)
             .putString("subtitle", subtitle)
+            .putString("email", email ?: prefs(context).getString("email", null))
             .apply()
     }
 

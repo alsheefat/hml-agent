@@ -28,12 +28,28 @@ object MemoryStore {
         }
     }
 
+    fun merge(context: Context, incoming: List<String>) {
+        if (incoming.isEmpty()) return
+        val current = all(context).toMutableList()
+        var changed = false
+        for (raw in incoming.asReversed()) {
+            val value = raw.trim()
+            if (value.isBlank()) continue
+            if (current.none { it.equals(value, ignoreCase = true) }) {
+                current.add(0, value)
+                changed = true
+            }
+        }
+        if (changed) persist(context, current.take(MAX_ITEMS))
+    }
+
     fun add(context: Context, memory: String): Boolean {
         val value = memory.trim().trimEnd('.', '!', '?')
         if (value.isBlank()) return false
         val current = all(context).filterNot { it.equals(value, ignoreCase = true) }.toMutableList()
         current.add(0, value)
         persist(context, current.take(MAX_ITEMS))
+        ConversationCloud.schedulePush(context)
         return true
     }
 
@@ -46,6 +62,7 @@ object MemoryStore {
         }
         if (filtered.size == current.size) return false
         persist(context, filtered)
+        ConversationCloud.schedulePush(context)
         return true
     }
 

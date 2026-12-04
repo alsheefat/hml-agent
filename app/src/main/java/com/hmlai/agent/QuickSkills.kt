@@ -99,6 +99,10 @@ object QuickSkills {
         """(?:please\s+)?(?:call|phone|dial)\s+(.+)""",
         flags
     )
+    private val downloadApp = Regex(
+        """(?:please\s+)?(?:download|install|get)\s+(?:me\s+)?(?:the\s+)?(?:app\s+)?(.+)""",
+        flags
+    )
 
     private fun appFor(token: String): MsgApp? {
         val t = token.lowercase().trim()
@@ -148,6 +152,7 @@ object QuickSkills {
         playOnYoutube.matchEntire(goal)?.let { m -> return YouTubeSkill(clean(m.groupValues[1])) }
         playAnything.matchEntire(goal)?.let { m ->
             val lower = goal.lowercase()
+            if (lower.contains("chess")) return ChessSkill()
             if (otherPlatforms.none { lower.contains(it) }) return YouTubeSkill(clean(m.groupValues[1]))
         }
 
@@ -163,6 +168,16 @@ object QuickSkills {
                 return CallSkill(name)
             }
         }
+
+        // ---- Install from the right store ----
+        downloadApp.matchEntire(goal)?.let { m ->
+            val raw = clean(m.groupValues[1])
+            val lower = raw.lowercase()
+            if (lower.contains("update") || lower == "hml" || lower.contains("hml agent")) return null
+            return InstallAppSkill(raw)
+        }
+
+        if (goal.lowercase().contains("chess")) return ChessSkill()
 
         return null
     }
@@ -541,5 +556,137 @@ class CallSkill(private val name: String) : QuickSkill {
         }
         // Some dialers start the call just by selecting the contact
         return SkillOutcome.Success("✅ Opened the contact card for $name. Tap Call if it didn't start automatically.")
+    }
+}
+
+private data class AppSource(val label: String, val playPackage: String?, val webSearch: String?)
+
+private fun resolveAppSource(raw: String): AppSource {
+    var text = raw.trim().trimEnd('.')
+    val fromWeb = Regex("(?i)\\s+(?:from|on|via|using)\\s+(taptap|tap tap|website|web|browser)\\s*$").find(text)
+    val webStore = fromWeb?.groupValues?.get(1)?.lowercase()?.contains("tap") == true
+    if (fromWeb != null) text = text.removeRange(fromWeb.range).trim()
+    val key = text.lowercase()
+    val play = when {
+        key.contains("free fire max") -> "com.dts.freefiremax" to "Free Fire MAX"
+        key == "free fire" || key.contains("free fire") -> "com.dts.freefireth" to "Free Fire"
+        key.contains("pubg") || key.contains("battlegrounds") -> "com.tencent.ig" to "PUBG Mobile"
+        key.contains("whatsapp") -> "com.whatsapp" to "WhatsApp"
+        key.contains("telegram") -> "org.telegram.messenger" to "Telegram"
+        key.contains("instagram") -> "com.instagram.android" to "Instagram"
+        key.contains("spotify") -> "com.spotify.music" to "Spotify"
+        key.contains("tiktok") -> "com.zhiliaoapp.musically" to "TikTok"
+        key.contains("chrome") -> "com.android.chrome" to "Chrome"
+        key.contains("chess") && !webStore -> "com.chess" to "Chess"
+        else -> null
+    }
+    if (webStore) {
+        return AppSource(text, null, "https://www.taptap.io/search?q=" + Uri.encode(text))
+    }
+    if (play != null) return AppSource(play.second, play.first, null)
+    return AppSource(text, null, null)
+}
+
+private fun packageInstalled(context: Context, pkg: String): Boolean = try {
+    context.packageManager.getPackageInfo(pkg, 0)
+    true
+} catch (_: Exception) {
+    false
+}
+
+/** Play Store when we know the package. Official website when the user named TapTap. Otherwise search Play. */
+class InstallAppSkill(private val rawName: String) : QuickSkill {
+    override fun run(env: SkillEnv): SkillOutcome {
+        val source = resolveAppSource(rawName)
+        if (source.playPackage != null && packageInstalled(env.context, source.playPackage)) {
+            env.launchPackage(listOf(source.playPackage), freshStart = false)
+            return SkillOutcome.Success("✅ ${source.label} is already installed. I opened it.")
+        }
+        if (source.webSearch != null) {
+            env.status("TapTap is a website, not Play Store")
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(source.webSearch)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                env.service.startActivity(intent)
+            } catch (_: Exception) {
+                return SkillOutcome.Failure("Couldn't open the TapTap page")
+            }
+            env.tools.sleep(1800)
+            return SkillOutcome.Failure(
+                "Opened the official TapTap page for ${source.label}. Continue on this page: tap Download or Install, then confirm Android's install dialog.",
+                stopHere = false
+            )
+        }
+        val market = if (source.playPackage != null) {
+            "market://details?id=${source.playPackage}"
+        } else {
+            "market://search?q=${Uri.encode(source.label)}"
+        }
+        env.status(if (source.playPackage != null) "Play Store · ${source.label}" else "Searching Play Store for ${source.label}")
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(market)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        intent.setPackage("com.android.vending")
+        try {
+            env.service.startActivity(intent)
+        } catch (_: Exception) {
+            val browser = Intent(Intent.ACTION_VIEW, Uri.parse(
+                if (source.playPackage != null) "https://play.google.com/store/apps/details?id=${source.playPackage}"
+                else "https://play.google.com/store/search?q=${Uri.encode(source.label)}&c=apps"
+            )).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                env.service.startActivity(browser)
+            } catch (e: Exception) {
+                return SkillOutcome.Failure("Couldn't open the Play Store")
+            }
+        }
+        val tools = env.tools
+        tools.sleep(1600)
+        env.status("Tapping Install")
+        val install = tools.waitFor(12_000, 500) {
+            tools.snapshot().firstOrNull {
+                val label = UiTools.norm(it.label)
+                !it.editable && (label == "install" || label == "update")
+            }
+        }
+        if (install != null) tools.click(install)
+        if (source.playPackage != null) {
+            val ready = tools.waitFor(90_000, 1500) {
+                if (packageInstalled(env.context, source.playPackage)) true else null
+            }
+            if (ready == true) {
+                return SkillOutcome.Success("✅ Installed ${source.label} from the Play Store.")
+            }
+            return SkillOutcome.Failure(
+                "Play Store is open for ${source.label}. Install was tapped if the button was visible, but the package is not installed yet.",
+                stopHere = false
+            )
+        }
+        return SkillOutcome.Failure(
+            "Play Store search is open for \"${source.label}\". Pick the official app and tap Install if it is not already installing.",
+            stopHere = false
+        )
+    }
+}
+
+/** Opens a chess app or site, then hands the live board to the vision planner. */
+class ChessSkill : QuickSkill {
+    override fun run(env: SkillEnv): SkillOutcome {
+        env.status("Opening a chess board")
+        val opened = env.launchPackage(
+            listOf("com.chess", "com.lichess.mobile", "com.chess.chess"),
+            freshStart = false
+        )
+        if (opened == null) {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://lichess.org/"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                env.service.startActivity(intent)
+            } catch (_: Exception) {
+                return SkillOutcome.Failure("Couldn't open a chess board")
+            }
+        }
+        env.tools.sleep(1600)
+        return SkillOutcome.Failure(
+            "A chess board should be on screen. FULL MATCH MODE: read every position from the screenshot, play the user's side with tap_point (piece then destination), wait on the opponent's turn, and continue until a result screen shows GAME_OVER. Never stop after one move. Never resign.",
+            stopHere = false
+        )
     }
 }

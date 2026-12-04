@@ -56,6 +56,7 @@ object ConversationStore {
         )
         writeAtomic(context, merged)
         trimOldConversations(context)
+        ConversationCloud.schedulePush(context)
     }
 
     fun rename(context: Context, id: String, newTitle: String) {
@@ -63,16 +64,22 @@ object ConversationStore {
         target.title = newTitle.trim().ifBlank { target.title }
         target.customTitle = true
         writeAtomic(context, target)
+        ConversationCloud.schedulePush(context)
     }
 
     fun setPinned(context: Context, id: String, pinned: Boolean) {
         val target = get(context, id) ?: return
         target.pinned = pinned
         writeAtomic(context, target)
+        ConversationCloud.schedulePush(context)
     }
 
-    fun delete(context: Context, id: String) {
+    fun delete(context: Context, id: String, userInitiated: Boolean = true) {
         File(dir(context), safeName(id)).delete()
+        if (userInitiated) {
+            ConversationCloud.tombstone(context, id)
+            ConversationCloud.schedulePush(context)
+        }
     }
 
     private fun migrateLegacyIfNeeded(context: Context) {
@@ -143,7 +150,14 @@ object ConversationStore {
         }
     }
 
-    private fun toJson(c: Conversation): JSONObject = JSONObject().apply {
+    /** Writes a conversation JSON object that arrived from the Google backup. */
+    fun importJson(context: Context, obj: JSONObject): Boolean {
+        val conversation = parseConversation(obj.toString()) ?: return false
+        writeAtomic(context, conversation)
+        return true
+    }
+
+    fun toJson(c: Conversation): JSONObject = JSONObject().apply {
         put("id", c.id)
         put("title", c.title)
         put("createdAt", c.createdAt)

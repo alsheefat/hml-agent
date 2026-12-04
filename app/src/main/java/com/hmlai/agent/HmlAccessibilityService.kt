@@ -185,10 +185,12 @@ class HmlAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow ?: return "Nothing readable is currently on screen."
         val elements = mutableListOf<String>()
         collectElements(root, elements)
+        val dm = resources.displayMetrics
+        val header = "package=${root.packageName} screen=${dm.widthPixels}x${dm.heightPixels}"
         return if (elements.isEmpty()) {
-            "The current screen has no readable elements."
+            "$header\nThe current screen has no readable text. Use the screenshot and tap_point."
         } else {
-            elements.joinToString("\n")
+            "$header\n" + elements.joinToString("\n")
         }
     }
 

@@ -123,6 +123,10 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris -> uris.forEach { addAttachment(it) } }
 
+    private val driveConsentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { pullCloudHistory(askConsent = false) }
+
     private var speechRecognizer: SpeechRecognizer? = null
     private var voiceDialog: android.app.Dialog? = null
 
@@ -228,6 +232,7 @@ class MainActivity : AppCompatActivity() {
         setupCommandChips()
         updateHomeVisibility()
         requestDevicePermissionsIfNeeded()
+        pullCloudHistory(askConsent = true)
 
         sendButton.setOnClickListener {
             val text = input.text.toString().trim()
@@ -390,6 +395,23 @@ class MainActivity : AppCompatActivity() {
                 else -> {
                     check.text = n.toString(); check.setTextColor(0xFF718094.toInt()); label.setTextColor(0xFF718094.toInt())
                 }
+            }
+        }
+    }
+
+    private fun pullCloudHistory(askConsent: Boolean) {
+        ConversationCloud.restore(
+            this,
+            if (askConsent) { intent -> driveConsentLauncher.launch(intent) } else null
+        ) { added ->
+            if (added <= 0 || isDestroyed) return@restore
+            runOnUiThread {
+                refreshHistory()
+                Toast.makeText(
+                    this,
+                    "Restored $added conversation${if (added == 1) "" else "s"} from your Google account.",
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
     }
@@ -1187,7 +1209,10 @@ class MainActivity : AppCompatActivity() {
         val actionTriggers = listOf(
             "play ", "watch ", "send ", "message ", "text ", "tell ", "reply ",
             "dm ", "post ", "search youtube", "find on youtube", "scroll to ",
-            "tap ", "share ", "follow ", "upload ", "download "
+            "tap ", "share ", "follow ", "upload ", "download ", "install ",
+            "chess", "play chess", "the match", "full match", "entire match",
+            "finish the game", "finish the match", "keep playing", "win the",
+            "lichess", "ludo", "carrom", "free fire", "pubg"
         )
         if (actionTriggers.any { t.contains(it) }) return true
 
@@ -1383,11 +1408,12 @@ class MainActivity : AppCompatActivity() {
                 put("active_goal", activeMissionGoal ?: "")
                 put("memories", JSONArray(MemoryStore.all(this@MainActivity).take(20)))
                 put("capabilities", JSONArray(listOf(
-                    "conversation", "context_followups", "memory", "scheduled_tasks",
-                    "screen_control", "accessibility", "screenshot_vision", "multimodal_attachments",
-                    "youtube_first_for_music", "cross_app_missions", "recovery", "verification"
+                    "conversation", "context_followups", "memory", "google_drive_history",
+                    "scheduled_tasks", "screen_control", "accessibility", "screenshot_vision",
+                    "tap_point", "play_store_install", "website_install", "chess_play",
+                    "multimodal_attachments", "cross_app_missions", "recovery", "verification"
                 )))
-                put("behavior", "React naturally to emotion and context. For ordinary conversational messages, do not answer like a dry search box: acknowledge, react, or show a small human conversational cue when appropriate. When reaction_required is true, a brief genuine reaction is REQUIRED before the useful answer. Target at least 3 of every 5 ordinary conversational turns, but never force a reaction into a command, factual lookup, or autonomous mission where it would feel unnatural. Vary the wording; do not repeat canned phrases. Distinguish conversation from commands. Resolve it/that/this/the second one from context. For missions use understand -> plan -> act -> observe -> verify -> recover -> finish. Never invent success.")
+                put("behavior", "You are HML, a phone-resident agent that understands the full request before acting. Work out where a thing lives (Play Store vs an official website) before you touch the screen. React naturally to emotion and context. For ordinary conversational messages, acknowledge or react before the useful answer when reaction_required is true. Never force a reaction into a command or mission. Resolve it/that/this/the second one from context. For missions use understand -> choose the source -> plan -> act -> observe the real screen -> verify -> recover -> finish. Never invent success. If the user deletes the app, their Google-backed history is restored on the next Google sign-in.")
             })
         }.toString()
 
