@@ -1,5 +1,6 @@
 package com.hmlai.agent
 
+import android.accounts.Account
 import android.content.Context
 import android.content.Intent
 import com.google.android.gms.auth.GoogleAuthUtil
@@ -14,12 +15,8 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * Conversations and explicit memories live in the user's private Google Drive
- * app-data folder (not visible in their Drive UI). Uninstalling HML Agent
- * deletes on-device files; signing back in with the same Google account pulls
- * them down again.
- *
- * Guest and Facebook sessions have no Drive token, so they stay on-device only.
+ * Backs up conversations + memories to the user's private Google Drive appData folder
+ * so history survives uninstall when they sign in with the same Google account.
  */
 object ConversationCloud {
     private const val SCOPE = "oauth2:https://www.googleapis.com/auth/drive.appdata"
@@ -67,11 +64,6 @@ object ConversationCloud {
         writeTombstones(context, all)
     }
 
-    /**
-     * Pulls the Google copy, merges by newest updatedAt, writes the result locally.
-     * [onConsent] is invoked on the main thread when Google needs another permission screen.
-     * [onRestored] receives how many conversations arrived from the cloud that were not already local.
-     */
     fun restore(context: Context, onConsent: ((Intent) -> Unit)?, onRestored: (Int) -> Unit) {
         val app = context.applicationContext
         Thread {
@@ -84,18 +76,31 @@ object ConversationCloud {
         }.start()
     }
 
-    private fun pullMerge(context: Context, onConsent: ((Intent) -> Unit)?): Int {
-        val account = GoogleSignIn.getLastSignedInAccount(context)?.account ?: return 0
-        val token = try {
+    private fun googleAccount(context: Context): Account? {
+        return try {
+            GoogleSignIn.getLastSignedInAccount(context)?.account
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun accessToken(context: Context, account: Account, onConsent: ((Intent) -> Unit)?): String? {
+        return try {
             GoogleAuthUtil.getToken(context, account, SCOPE)
         } catch (e: UserRecoverableAuthException) {
-            if (onConsent != null) {
-                android.os.Handler(android.os.Looper.getMainLooper()).post { onConsent(e.intent) }
+            val intent = e.intent
+            if (onConsent != null && intent != null) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post { onConsent(intent) }
             }
-            return 0
+            null
         } catch (_: Exception) {
-            return 0
+            null
         }
+    }
+
+    private fun pullMerge(context: Context, onConsent: ((Intent) -> Unit)?): Int {
+        val account = googleAccount(context) ?: return 0
+        val token = accessToken(context, account, onConsent) ?: return 0
 
         val fileId = findFileId(token) ?: return 0
         prefs(context).edit().putString(KEY_FILE_ID, fileId).apply()
@@ -109,8 +114,7 @@ object ConversationCloud {
                 if (id.isNotBlank()) remoteDeleted[id] = o.optLong("at", 0L)
             }
         }
-        val localDeleted = tombstones(context)
-        val deleted = HashMap<String, Long>(localDeleted)
+        val deleted = HashMap(tombstones(context))
         for ((id, at) in remoteDeleted) {
             val prev = deleted[id] ?: 0L
             if (at > prev) deleted[id] = at
@@ -153,23 +157,13 @@ object ConversationCloud {
         } finally {
             suppress = false
         }
-        // Local chats that the cloud has never seen get uploaded.
         if (localBefore.isNotEmpty()) schedulePush(context)
         return added
     }
 
     private fun pushNow(context: Context, consent: ((Intent) -> Unit)?) {
-        val account = GoogleSignIn.getLastSignedInAccount(context)?.account ?: return
-        val token = try {
-            GoogleAuthUtil.getToken(context, account, SCOPE)
-        } catch (e: UserRecoverableAuthException) {
-            if (consent != null) {
-                android.os.Handler(android.os.Looper.getMainLooper()).post { consent(e.intent) }
-            }
-            return
-        } catch (_: Exception) {
-            return
-        }
+        val account = googleAccount(context) ?: return
+        val token = accessToken(context, account, consent) ?: return
 
         val payload = JSONObject().apply {
             put("version", 1)
@@ -190,11 +184,12 @@ object ConversationCloud {
         }.toString()
 
         val existing = prefs(context).getString(KEY_FILE_ID, null) ?: findFileId(token)
+        val body = payload.toRequestBody("application/json".toMediaType())
         if (existing != null) {
             prefs(context).edit().putString(KEY_FILE_ID, existing).apply()
             val req = Request.Builder()
                 .url("https://www.googleapis.com/upload/drive/v3/files/$existing?uploadType=media")
-                .patch(payload.toRequestBody("application/json".toMediaType()))
+                .method("PATCH", body)
                 .header("Authorization", "Bearer $token")
                 .build()
             client.newCall(req).execute().close()
@@ -204,7 +199,7 @@ object ConversationCloud {
                 put("name", FILE_NAME)
                 put("parents", JSONArray().put("appDataFolder"))
             }.toString()
-            val body = buildString {
+            val multipart = buildString {
                 append("--$boundary\r\n")
                 append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
                 append(meta).append("\r\n")
@@ -215,14 +210,17 @@ object ConversationCloud {
             }
             val req = Request.Builder()
                 .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
-                .post(body.toRequestBody("multipart/related; boundary=$boundary".toMediaType()))
+                .post(multipart.toRequestBody("multipart/related; boundary=$boundary".toMediaType()))
                 .header("Authorization", "Bearer $token")
                 .build()
             client.newCall(req).execute().use { response ->
                 val text = response.body?.string().orEmpty()
                 if (response.isSuccessful) {
-                    val id = JSONObject(text).optString("id")
-                    if (id.isNotBlank()) prefs(context).edit().putString(KEY_FILE_ID, id).apply()
+                    try {
+                        val id = JSONObject(text).optString("id")
+                        if (id.isNotBlank()) prefs(context).edit().putString(KEY_FILE_ID, id).apply()
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }
@@ -234,7 +232,11 @@ object ConversationCloud {
         val req = Request.Builder().url(url).header("Authorization", "Bearer $token").build()
         client.newCall(req).execute().use { response ->
             if (!response.isSuccessful) return null
-            val files = JSONObject(response.body?.string().orEmpty()).optJSONArray("files") ?: return null
+            val files = try {
+                JSONObject(response.body?.string().orEmpty()).optJSONArray("files")
+            } catch (_: Exception) {
+                null
+            } ?: return null
             if (files.length() == 0) return null
             return files.getJSONObject(0).optString("id").ifBlank { null }
         }
@@ -247,8 +249,11 @@ object ConversationCloud {
             .build()
         client.newCall(req).execute().use { response ->
             if (!response.isSuccessful) return null
-            val text = response.body?.string().orEmpty()
-            return try { JSONObject(text) } catch (_: Exception) { null }
+            return try {
+                JSONObject(response.body?.string().orEmpty())
+            } catch (_: Exception) {
+                null
+            }
         }
     }
 

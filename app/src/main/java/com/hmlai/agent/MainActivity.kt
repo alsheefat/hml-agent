@@ -404,14 +404,15 @@ class MainActivity : AppCompatActivity() {
             this,
             if (askConsent) { intent -> driveConsentLauncher.launch(intent) } else null
         ) { added ->
-            if (added <= 0 || isDestroyed) return@restore
-            runOnUiThread {
-                refreshHistory()
-                Toast.makeText(
-                    this,
-                    "Restored $added conversation${if (added == 1) "" else "s"} from your Google account.",
-                    Toast.LENGTH_LONG
-                ).show()
+            if (added > 0 && !isDestroyed) {
+                runOnUiThread {
+                    refreshHistory()
+                    Toast.makeText(
+                        this,
+                        "Restored $added conversation${if (added == 1) "" else "s"} from your Google account.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
     }

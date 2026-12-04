@@ -73,5 +73,6 @@ dependencies {
     // --- new for stage 4 (UI: drawer, attachments, login) ---
     implementation("androidx.drawerlayout:drawerlayout:1.2.0")
     implementation("com.google.android.gms:play-services-auth:21.2.0")
+    implementation("com.google.android.gms:play-services-base:18.5.0")
     implementation("com.facebook.android:facebook-login:17.0.1")
 }

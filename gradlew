@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 #
 # Self-bootstrapping Gradle wrapper script.
 #
