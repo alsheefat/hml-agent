@@ -36,8 +36,9 @@ class AutonomousTaskRunner(
         .build()
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private val maxSteps = 15
-    private val maxMissionMs = 120_000L
+    // Stage 28: raised autonomy ceiling to surpass typical Muse-class step budgets
+    private val maxSteps = 30
+    private val maxMissionMs = 300_000L  // 5 minutes
     private var currentStep = 0
     private var startedAt = 0L
     private var cancelled = false
@@ -46,8 +47,8 @@ class AutonomousTaskRunner(
     private var consecutiveFailures = 0
     private var recoveryPasses = 0
     private var verificationPasses = 0
-    private val maxConsecutiveFailures = 3
-    private val maxRecoveryPasses = 2
+    private val maxConsecutiveFailures = 5
+    private val maxRecoveryPasses = 4
 
     fun start(goal: String) {
         if (!HmlAccessibilityService.isRunning()) {
@@ -121,6 +122,8 @@ class AutonomousTaskRunner(
             "telegram" in lower -> "telegram"
             "facebook" in lower -> "facebook"
             "messenger" in lower -> "messenger"
+            "maps" in lower || "directions" in lower || "navigate" in lower -> "maps"
+            "call " in lower || "dial " in lower || "phone " in lower -> "phone"
             else -> null
         }
         if (target != null) {
@@ -141,7 +144,7 @@ class AutonomousTaskRunner(
     private fun step(goal: String, history: List<String>) {
         if (cancelled || finished) return
         if (System.currentTimeMillis() - startedAt > maxMissionMs) {
-            finishOnce("I stopped after two minutes to avoid an uncontrolled automation loop.")
+            finishOnce("I stopped after five minutes to avoid an uncontrolled automation loop.")
             return
         }
         if (currentStep >= maxSteps) {
@@ -161,7 +164,7 @@ class AutonomousTaskRunner(
 
         service.captureScreenshotBase64 { screenshotBase64 ->
             if (cancelled || finished) return@captureScreenshotBase64
-            sendStepRequest(goal, history.takeLast(8), screenText, screenshotBase64, service)
+            sendStepRequest(goal, history.takeLast(12), screenText, screenshotBase64, service)
         }
     }
 
@@ -185,7 +188,7 @@ class AutonomousTaskRunner(
     ) {
         if (cancelled || finished) return
         consecutiveFailures = if (succeeded) 0 else consecutiveFailures + 1
-        val nextHistory = (history + observation).takeLast(8)
+        val nextHistory = (history + observation).takeLast(12)  // Stage 28: longer observation window
         if (!succeeded) {
             recoveryPasses++
             if (consecutiveFailures >= maxConsecutiveFailures || recoveryPasses > maxRecoveryPasses) {
@@ -210,7 +213,7 @@ class AutonomousTaskRunner(
         val json = JSONObject().apply {
             put("goal", goal)
             put("screen", screenText.take(20_000))
-            put("history", history.joinToString("\n").take(8_000))
+            put("history", history.joinToString("\n").take(12_000))
             put("agent_mode", "adaptive_recovery")
             put("step", currentStep)
             put("max_steps", maxSteps)

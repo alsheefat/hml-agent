@@ -10,7 +10,7 @@ import org.json.JSONArray
 object MemoryStore {
     private const val PREFS = "hml_agent_memory"
     private const val KEY = "items"
-    private const val MAX_ITEMS = 40
+    private const val MAX_ITEMS = 80  // Stage 28: larger long-term memory capacity
 
     fun all(context: Context): List<String> {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

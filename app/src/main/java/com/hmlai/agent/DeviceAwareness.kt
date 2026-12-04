@@ -36,12 +36,16 @@ object DeviceAwareness {
         val stat = StatFs(context.filesDir.absolutePath)
         val freeMb = (stat.availableBytes / (1024L * 1024L)).coerceAtLeast(0L)
 
+        val now = java.util.Calendar.getInstance()
         return JSONObject().apply {
             put("battery_percent", batteryPct)
             put("charging", charging)
             put("network_online", online)
             put("network_transport", transport)
             put("free_storage_mb", freeMb)
+            put("local_hour", now.get(java.util.Calendar.HOUR_OF_DAY))
+            put("local_minute", now.get(java.util.Calendar.MINUTE))
+            put("day_of_week", now.get(java.util.Calendar.DAY_OF_WEEK))
             put("target_apps", installedTargetApps(context))
         }
     }
@@ -55,7 +59,15 @@ object DeviceAwareness {
             "whatsapp" to "com.whatsapp",
             "telegram" to "org.telegram.messenger",
             "facebook" to "com.facebook.katana",
-            "messenger" to "com.facebook.orca"
+            "messenger" to "com.facebook.orca",
+            "maps" to "com.google.android.apps.maps",
+            "chrome" to "com.android.chrome",
+            "spotify" to "com.spotify.music",
+            "clock" to "com.google.android.deskclock",
+            "calendar" to "com.google.android.calendar",
+            "camera" to "com.google.android.GoogleCamera",
+            "phone" to "com.google.android.dialer",
+            "contacts" to "com.google.android.contacts"
         )
         for ((name, pkg) in targets) {
             apps.put(name, try {

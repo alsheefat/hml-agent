@@ -86,6 +86,20 @@ object QuickSkills {
         "facebook", "tiktok", "play store", "playstore", "game", "ludo", "pubg", "free fire"
     )
 
+    // Stage 28 skills
+    private val mapsTo = Regex(
+        """(?:please\s+)?(?:open\s+)?(?:maps?|google\s+maps?|directions?)\s+(?:to|for|of|near)?\s*(.+)""",
+        flags
+    )
+    private val directionsTo = Regex(
+        """(?:please\s+)?(?:get|show|give)\s+(?:me\s+)?directions?\s+(?:to|for)\s+(.+)""",
+        flags
+    )
+    private val callContact = Regex(
+        """(?:please\s+)?(?:call|phone|dial)\s+(.+)""",
+        flags
+    )
+
     private fun appFor(token: String): MsgApp? {
         val t = token.lowercase().trim()
         return when {
@@ -136,6 +150,20 @@ object QuickSkills {
             val lower = goal.lowercase()
             if (otherPlatforms.none { lower.contains(it) }) return YouTubeSkill(clean(m.groupValues[1]))
         }
+
+        // ---- Stage 28: Maps / Directions ----
+        mapsTo.matchEntire(goal)?.let { m -> return MapsSkill(clean(m.groupValues[1])) }
+        directionsTo.matchEntire(goal)?.let { m -> return MapsSkill(clean(m.groupValues[1])) }
+
+        // ---- Stage 28: Call contact ----
+        callContact.matchEntire(goal)?.let { m ->
+            val name = clean(m.groupValues[1])
+            // Avoid matching "call me later" style phrases
+            if (name.length in 2..40 && !name.contains(" me ") && !name.startsWith("me ")) {
+                return CallSkill(name)
+            }
+        }
+
         return null
     }
 
@@ -394,5 +422,124 @@ class MessageSkill(
                 if (bubble) true else null
             }
         } != null
+    }
+}
+
+// =====================================================================================
+// Stage 28: Maps / Directions skill
+// =====================================================================================
+class MapsSkill(private val place: String) : QuickSkill {
+    override fun run(env: SkillEnv): SkillOutcome {
+        env.status("Opening Maps for $place")
+        val pkg = env.launchPackage(
+            listOf("com.google.android.apps.maps", "com.android.maps", "com.waze"),
+            freshStart = true
+        ) ?: return SkillOutcome.Failure("Maps isn't installed")
+        env.tools.sleep(1800)
+
+        env.status("Searching for $place")
+        val tools = env.tools
+        // Prefer the search box
+        val search = tools.waitFor(8_000, 400) {
+            tools.snapshot().firstOrNull {
+                it.editable && (it.searchable.contains("search") || it.searchable.contains("here"))
+            }
+        } ?: return SkillOutcome.Failure("Couldn't find the Maps search box")
+
+        if (!tools.setText(search, place)) return SkillOutcome.Failure("Couldn't type the place name")
+        tools.sleep(900)
+
+        // Press search / select first result
+        val result = tools.waitFor(6_000, 400) {
+            tools.snapshot().firstOrNull {
+                !it.editable && it.clickable &&
+                    (UiTools.norm(it.label).contains(UiTools.norm(place).take(8)) ||
+                     it.searchable.contains("directions") || it.searchable.contains("result"))
+            }
+        }
+        if (result != null) {
+            tools.click(result)
+            tools.sleep(1200)
+        } else {
+            // Fallback: try a search/submit looking control
+            val submit = tools.snapshot().firstOrNull {
+                !it.editable && (it.searchable.contains("search") || it.searchable.contains("go") ||
+                        UiTools.norm(it.desc).contains("search"))
+            }
+            if (submit != null) tools.click(submit)
+            tools.sleep(1500)
+        }
+
+        // Try to hit Directions if present
+        val directions = tools.waitFor(5_000, 400) {
+            tools.snapshot().firstOrNull {
+                !it.editable && (it.searchable.contains("directions") || it.searchable.contains("go") ||
+                        UiTools.norm(it.text) == "directions" || UiTools.norm(it.desc) == "directions")
+            }
+        }
+        if (directions != null) {
+            tools.click(directions)
+            tools.sleep(800)
+        }
+
+        return SkillOutcome.Success("✅ Opened Maps for \"$place\".")
+    }
+}
+
+// =====================================================================================
+// Stage 28: Call a contact by name
+// =====================================================================================
+class CallSkill(private val name: String) : QuickSkill {
+    override fun run(env: SkillEnv): SkillOutcome {
+        env.status("Looking up $name")
+        // Prefer the system dialer / contacts deep link if possible
+        val tools = env.tools
+        val dialerPkgs = listOf(
+            "com.google.android.dialer",
+            "com.android.dialer",
+            "com.samsung.android.dialer",
+            "com.google.android.contacts"
+        )
+        val pkg = env.launchPackage(dialerPkgs, freshStart = true)
+            ?: return SkillOutcome.Failure("Phone / Contacts app not found")
+
+        tools.sleep(1600)
+        env.status("Searching for $name")
+
+        val search = tools.waitFor(7_000, 400) {
+            tools.snapshot().firstOrNull {
+                it.editable && (it.searchable.contains("search") || it.searchable.contains("name") ||
+                        it.searchable.contains("number"))
+            }
+        } ?: return SkillOutcome.Failure("Couldn't find the search field in the dialer")
+
+        if (!tools.setText(search, name)) return SkillOutcome.Failure("Couldn't type the contact name")
+        tools.sleep(1200)
+
+        val contact = tools.waitFor(6_000, 400) {
+            val target = UiTools.norm(name)
+            tools.snapshot().firstOrNull {
+                !it.editable && it.clickable &&
+                    UiTools.norm(it.label).contains(target) &&
+                    !it.searchable.contains("search")
+            }
+        } ?: return SkillOutcome.Failure("Couldn't find \"$name\" in contacts")
+
+        tools.click(contact)
+        tools.sleep(900)
+
+        // Look for Call button
+        val callBtn = tools.waitFor(5_000, 300) {
+            tools.snapshot().firstOrNull {
+                !it.editable && (it.searchable.contains("call") || UiTools.norm(it.desc).contains("call") ||
+                        UiTools.norm(it.text) == "call")
+            }
+        }
+        if (callBtn != null) {
+            tools.click(callBtn)
+            return SkillOutcome.Success("✅ Calling $name now.")
+        }
+        // Some dialers start the call just by selecting the contact
+        return SkillOutcome.Success("✅ Opened the contact card for $name. Tap Call if it didn't start automatically.")
     }
 }
