@@ -96,7 +96,7 @@ object QuickSkills {
         flags
     )
     private val callContact = Regex(
-        """(?:please\s+)?(?:call|phone|dial)\s+(.+)""",
+        """(?:please\s+)?(?:call|phone|dial|ring)\s+(.+)""",
         flags
     )
     private val downloadApp = Regex(
@@ -160,12 +160,14 @@ object QuickSkills {
         mapsTo.matchEntire(goal)?.let { m -> return MapsSkill(clean(m.groupValues[1])) }
         directionsTo.matchEntire(goal)?.let { m -> return MapsSkill(clean(m.groupValues[1])) }
 
-        // ---- Stage 28: Call contact ----
+        // ---- Stage 28/30: Call contact (with optional SIM 1 / SIM 2) ----
         callContact.matchEntire(goal)?.let { m ->
-            val name = clean(m.groupValues[1])
+            val rawBody = clean(m.groupValues[1])
+            val parsed = SimCallHelper.splitTargetAndSim(rawBody)
+            val name = parsed.target
             // Avoid matching "call me later" style phrases
             if (name.length in 2..40 && !name.contains(" me ") && !name.startsWith("me ")) {
-                return CallSkill(name)
+                return CallSkill(name, parsed.simSlotIndex, parsed.carrierQuery, parsed.rawSimLabel)
             }
         }
 
@@ -312,6 +314,38 @@ class MessageSkill(
         val tools = env.tools
         if (person.isBlank() || message.isBlank()) return SkillOutcome.Failure("I need both a name and a message")
 
+        if (app.label == "Instagram") {
+            return runInstagram(env)
+        }
+
+        // Fast path for WhatsApp if the contact resolves cleanly to a phone number.
+        if (app.label == "WhatsApp") {
+            val resolved = ContactResolver.resolve(env.context, person)
+            if (resolved is ContactResolution.Found) {
+                val intl = toWhatsAppDigits(env.context, resolved.contact.phoneNumber)
+                if (intl.length >= 8) {
+                    env.status("Opening WhatsApp chat with ${resolved.contact.name}")
+                    val uri = Uri.parse("https://api.whatsapp.com/send?phone=$intl")
+                    for (pkg in app.packages) {
+                        val intent = Intent(Intent.ACTION_VIEW, uri)
+                            .setPackage(pkg)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        if (intent.resolveActivity(env.context.packageManager) != null) {
+                            try {
+                                env.service.startActivity(intent)
+                                val composer = tools.waitFor(8_000, 350) { findComposer(tools.snapshot(), env.screenHeight) }
+                                if (composer != null) {
+                                    return typeAndSend(env, composer)
+                                }
+                            } catch (_: Exception) {
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
         env.status("Opening ${app.label}")
         env.launchPackage(app.packages, freshStart = true)
             ?: return SkillOutcome.Failure("${app.label} isn't installed")
@@ -354,13 +388,159 @@ class MessageSkill(
         env.status("Opening the chat")
         val composer = tools.waitFor(11_000, 400) { findComposer(tools.snapshot(), env.screenHeight) }
             ?: return SkillOutcome.Failure("The chat with \"$person\" didn't open")
-        tools.sleep(500)
+        return typeAndSend(env, composer)
+    }
 
+    /** Instagram has two paths: (A) DM Inbox search (fast for existing threads)
+     *  and (B) Explore/Search -> Accounts -> Profile -> Message (works for public
+     *  figures & accounts you haven't messaged yet). */
+    private fun runInstagram(env: SkillEnv): SkillOutcome {
+        val tools = env.tools
+        env.status("Opening Instagram")
+        env.launchPackage(app.packages, freshStart = true)
+            ?: return SkillOutcome.Failure("Instagram isn't installed")
+        tools.waitFor(14_000) { if (tools.activePackage() in app.packages) true else null }
+            ?: return SkillOutcome.Failure("Instagram didn't open")
+        tools.sleep(1300)
+
+        val screenW = env.context.resources.displayMetrics.widthPixels
+        val screenH = env.context.resources.displayMetrics.heightPixels
+
+        // Path A: Try opening DM Inbox first
+        val dmEntry = findInstagramDmEntry(tools.snapshot(), screenW, screenH)
+        if (dmEntry != null) {
+            env.status("Opening Instagram Direct")
+            tools.click(dmEntry)
+            tools.sleep(1100)
+            val dmSearch = tools.waitFor(6_000, 350) { findSearchEntry(tools.snapshot()) }
+            if (dmSearch != null) {
+                tools.click(dmSearch)
+                val edit = tools.waitFor(4_000, 300) {
+                    val nodes = tools.snapshot()
+                    nodes.firstOrNull { it.editable && it.searchable.contains("search") }
+                        ?: nodes.firstOrNull { it.editable }
+                }
+                if (edit != null && tools.setText(edit, person)) {
+                    tools.sleep(1400)
+                    val match = tools.waitFor(5_000, 400) {
+                        pickResult(tools.snapshot(), edit.bounds.bottom, UiTools.norm(person))
+                    }
+                    if (match != null) {
+                        tools.click(match)
+                        val composer = tools.waitFor(8_000, 350) { findComposer(tools.snapshot(), screenH) }
+                        if (composer != null) return typeAndSend(env, composer)
+                    }
+                }
+            }
+            // Return to feed/main tabs before Path B
+            env.service.goBack()
+            tools.sleep(600)
+            env.service.goBack()
+            tools.sleep(600)
+        }
+
+        // Path B: Bottom Search tab -> search person -> Accounts -> Profile -> Message
+        env.status("Searching Instagram for $person")
+        val searchTab = tools.waitFor(6_000, 350) {
+            val nodes = tools.snapshot()
+            nodes.firstOrNull {
+                !it.editable && it.bounds.top > screenH * 0.78 &&
+                    (it.searchable.contains("search and explore") || it.searchable == "search")
+            } ?: nodes.firstOrNull { !it.editable && it.searchable.contains("search and explore") }
+        } ?: return SkillOutcome.Failure("Couldn't find Instagram Search or DM inbox")
+        tools.click(searchTab)
+        tools.sleep(900)
+
+        val searchEntry = tools.waitFor(6_000, 350) { findSearchEntry(tools.snapshot()) }
+            ?: return SkillOutcome.Failure("Couldn't find Instagram's search bar")
+        tools.click(searchEntry)
+        val searchInput = tools.waitFor(5_000, 300) {
+            val nodes = tools.snapshot()
+            nodes.firstOrNull { it.editable && it.searchable.contains("search") } ?: nodes.firstOrNull { it.editable }
+        } ?: return SkillOutcome.Failure("Instagram search input didn't open")
+
+        if (!tools.setText(searchInput, person)) {
+            return SkillOutcome.Failure("Couldn't type \"$person\" into Instagram search")
+        }
+        tools.sleep(500)
+        env.service.performImeAction()
+        tools.sleep(1500)
+
+        // Tap "Accounts" tab if Instagram shows result category tabs
+        val accountsTab = tools.snapshot().firstOrNull {
+            !it.editable && UiTools.norm(it.label) == "accounts"
+        }
+        if (accountsTab != null) {
+            tools.click(accountsTab)
+            tools.sleep(1100)
+        }
+
+        env.status("Opening $person's profile")
+        val profileRow = tools.waitFor(8_000, 450) {
+            pickResult(tools.snapshot(), searchInput.bounds.bottom, UiTools.norm(person))
+        } ?: return SkillOutcome.Failure("Couldn't find \"$person\" on Instagram")
+        tools.click(profileRow)
+        tools.sleep(1500)
+
+        // Check if Instagram profile has a "Message" button
+        val msgButton = tools.waitFor(7_000, 400) {
+            tools.snapshot().firstOrNull {
+                !it.editable && (UiTools.norm(it.text) == "message" || UiTools.norm(it.desc) == "message")
+            }
+        }
+        if (msgButton == null) {
+            val snapText = tools.snapshot().joinToString(" ") { it.label.lowercase() }
+            if (snapText.contains("can t message") || snapText.contains("cannot message") ||
+                snapText.contains("unless they follow") || snapText.contains("this account is private")
+            ) {
+                return SkillOutcome.Failure(
+                    "Opened $person's Instagram profile, but Instagram does not allow direct messages to this account.",
+                    stopHere = true
+                )
+            }
+            return SkillOutcome.Failure("Couldn't find the Message button on $person's Instagram profile")
+        }
+
+        tools.click(msgButton)
+        val composer = tools.waitFor(9_000, 400) { findComposer(tools.snapshot(), screenH) }
+        if (composer == null) {
+            val snapText = tools.snapshot().joinToString(" ") { it.label.lowercase() }
+            if (snapText.contains("can't receive") || snapText.contains("cannot receive") ||
+                snapText.contains("invite sent") || snapText.contains("not everyone can message")
+            ) {
+                return SkillOutcome.Failure(
+                    "Instagram blocked sending a message to $person (account restricts incoming DMs).",
+                    stopHere = true
+                )
+            }
+            return SkillOutcome.Failure("The Instagram DM box with \"$person\" didn't open")
+        }
+        return typeAndSend(env, composer)
+    }
+
+    private fun findInstagramDmEntry(nodes: List<UiNode>, screenW: Int, screenH: Int): UiNode? {
+        val dmMarkers = listOf("direct", "messages", "messenger", "unread message", "no unread messages")
+        nodes.firstOrNull { node ->
+            !node.editable && node.clickable &&
+                dmMarkers.any { node.searchable.contains(it) } &&
+                !node.searchable.contains("search")
+        }?.let { return it }
+
+        // Fallback: top-right clickable icon on Instagram's header bar
+        return nodes.filter {
+            !it.editable && it.clickable &&
+                it.bounds.top in 0..(screenH * 0.16).toInt() &&
+                it.bounds.left > screenW * 0.72
+        }.maxByOrNull { it.bounds.right }
+    }
+
+    private fun typeAndSend(env: SkillEnv, composer: UiNode): SkillOutcome {
+        val tools = env.tools
+        tools.sleep(450)
         env.status("Typing the message")
         if (!tools.setText(composer, message)) return SkillOutcome.Failure("Couldn't type the message")
         tools.sleep(500)
 
-        // ---- 4) press Send and check it really went ----
         env.status("Sending")
         val send = tools.waitFor(5_000, 300) { findSend(tools.snapshot()) }
             ?: return SkillOutcome.Failure("Couldn't find the Send button")
@@ -368,7 +548,6 @@ class MessageSkill(
         if (confirmSent(env, composer)) {
             return SkillOutcome.Success("✅ Sent \"$message\" to $person on ${app.label}.")
         }
-        // Maybe the tap missed; try once more with a fresh Send button.
         val send2 = tools.waitFor(2_000, 300) { findSend(tools.snapshot()) }
         if (send2 != null) {
             tools.click(send2)
@@ -380,6 +559,21 @@ class MessageSkill(
             "I pressed Send in ${app.label} but couldn't confirm it went through. Please check the chat with $person.",
             stopHere = true
         )
+    }
+
+    private fun toWhatsAppDigits(context: Context, raw: String): String {
+        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? android.telephony.TelephonyManager
+        val iso = (tm?.simCountryIso?.takeIf { it.isNotBlank() }
+            ?: tm?.networkCountryIso?.takeIf { it.isNotBlank() }
+            ?: java.util.Locale.getDefault().country.takeIf { it.isNotBlank() }
+            ?: "BD").uppercase()
+        val e164 = try {
+            android.telephony.PhoneNumberUtils.formatNumberToE164(raw, iso)
+        } catch (_: Exception) {
+            null
+        }
+        val digits = (e164 ?: raw).filter { it.isDigit() }
+        return if (e164 == null && digits.startsWith("01") && digits.length == 11) "880" + digits.substring(1) else digits
     }
 
     private fun findSearchEntry(nodes: List<UiNode>): UiNode? {
@@ -502,12 +696,29 @@ class MapsSkill(private val place: String) : QuickSkill {
 }
 
 // =====================================================================================
-// Stage 28: Call a contact by name
+// Stage 28/30: Call a contact by name (with optional SIM 1 / SIM 2 / carrier support)
 // =====================================================================================
-class CallSkill(private val name: String) : QuickSkill {
+class CallSkill(
+    private val name: String,
+    private val simSlotIndex: Int? = null,
+    private val carrierQuery: String? = null,
+    private val rawSimLabel: String? = null
+) : QuickSkill {
     override fun run(env: SkillEnv): SkillOutcome {
-        env.status("Looking up $name")
-        // Prefer the system dialer / contacts deep link if possible
+        env.status(
+            if (rawSimLabel != null) "Calling $name via $rawSimLabel" else "Looking up $name"
+        )
+        // Prefer direct TelecomManager call when CALL_PHONE is granted & contact resolves cleanly.
+        val directResult = SimCallHelper.placeCall(
+            env.context, name, simSlotIndex, carrierQuery, rawSimLabel
+        )
+        if (directResult.startsWith("📞")) {
+            return SkillOutcome.Success(directResult)
+        }
+        if (directResult.contains("more than one contact", ignoreCase = true)) {
+            return SkillOutcome.Failure(directResult, stopHere = true)
+        }
+
         val tools = env.tools
         val dialerPkgs = listOf(
             "com.google.android.dialer",
@@ -515,8 +726,8 @@ class CallSkill(private val name: String) : QuickSkill {
             "com.samsung.android.dialer",
             "com.google.android.contacts"
         )
-        val pkg = env.launchPackage(dialerPkgs, freshStart = true)
-            ?: return SkillOutcome.Failure("Phone / Contacts app not found")
+        env.launchPackage(dialerPkgs, freshStart = true)
+            ?: return SkillOutcome.Failure(directResult)
 
         tools.sleep(1600)
         env.status("Searching for $name")
@@ -540,10 +751,12 @@ class CallSkill(private val name: String) : QuickSkill {
             }
         } ?: return SkillOutcome.Failure("Couldn't find \"$name\" in contacts")
 
+        if (simSlotIndex != null || !carrierQuery.isNullOrBlank()) {
+            SimChooserApprover.arm(simSlotIndex, carrierQuery, rawSimLabel)
+        }
         tools.click(contact)
         tools.sleep(900)
 
-        // Look for Call button
         val callBtn = tools.waitFor(5_000, 300) {
             tools.snapshot().firstOrNull {
                 !it.editable && (it.searchable.contains("call") || UiTools.norm(it.desc).contains("call") ||
@@ -552,9 +765,9 @@ class CallSkill(private val name: String) : QuickSkill {
         }
         if (callBtn != null) {
             tools.click(callBtn)
-            return SkillOutcome.Success("✅ Calling $name now.")
+            val simSuffix = rawSimLabel?.let { " via $it" } ?: ""
+            return SkillOutcome.Success("✅ Calling $name$simSuffix now.")
         }
-        // Some dialers start the call just by selecting the contact
         return SkillOutcome.Success("✅ Opened the contact card for $name. Tap Call if it didn't start automatically.")
     }
 }
@@ -666,14 +879,26 @@ class InstallAppSkill(private val rawName: String) : QuickSkill {
     }
 }
 
-/** Opens a chess app or site, then hands the live board to the vision planner. */
+/** Opens an installed chess app (or Lichess web if none installed), then hands the live board to the vision planner. */
 class ChessSkill : QuickSkill {
     override fun run(env: SkillEnv): SkillOutcome {
-        env.status("Opening a chess board")
-        val opened = env.launchPackage(
-            listOf("com.chess", "com.lichess.mobile", "com.chess.chess"),
-            freshStart = false
-        )
+        env.status("Opening chess")
+        val preferred = mutableListOf("com.chess", "com.lichess.mobile", "com.chess.chess")
+        val pm = env.context.packageManager
+        val discovered = pm.getInstalledApplications(android.content.pm.PackageManager.GET_META_DATA)
+            .filter { pm.getLaunchIntentForPackage(it.packageName) != null }
+            .filter {
+                val label = pm.getApplicationLabel(it).toString().lowercase()
+                val pkg = it.packageName.lowercase()
+                label.contains("chess") || label.contains("lichess") ||
+                    pkg.contains("chess") || pkg.contains("lichess")
+            }
+            .map { it.packageName }
+        for (pkg in discovered) {
+            if (pkg !in preferred) preferred.add(pkg)
+        }
+
+        val opened = env.launchPackage(preferred, freshStart = false)
         if (opened == null) {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://lichess.org/"))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -683,9 +908,12 @@ class ChessSkill : QuickSkill {
                 return SkillOutcome.Failure("Couldn't open a chess board")
             }
         }
-        env.tools.sleep(1600)
+        env.tools.sleep(1500)
         return SkillOutcome.Failure(
-            "A chess board should be on screen. FULL MATCH MODE: read every position from the screenshot, play the user's side with tap_point (piece then destination), wait on the opponent's turn, and continue until a result screen shows GAME_OVER. Never stop after one move. Never resign.",
+            "Chess is open on screen. FULL MATCH MODE: read every board position from the screenshot. " +
+                "If a menu/home screen is shown, start or resume the match first. On our turn, play the best legal move " +
+                "using tap_point (piece square then destination square, or drag with swipe). On the opponent's turn, wait. " +
+                "Continue until a win/loss/draw/checkmate result screen shows GAME_OVER. Never stop after one move. Never resign.",
             stopHere = false
         )
     }

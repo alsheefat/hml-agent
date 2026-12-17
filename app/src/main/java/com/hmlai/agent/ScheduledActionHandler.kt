@@ -59,21 +59,42 @@ object ScheduledActionHandler {
             return ScheduledCommand(triggerAt, "alarm", "HML Alarm", raw)
         }
 
-        // "remind me to <thing> at <time>"
-        val reminderMatch = Regex("^remind me to (.+?) at (.+)$", RegexOption.IGNORE_CASE).find(raw)
+        // Timer: "set a timer for 5 minutes" / "timer for 10 mins"
+        val timerMatch = Regex(
+            "^(?:set\\s+)?(?:a\\s+)?timer\\s+(?:for|of)\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        ).find(raw)
+        if (timerMatch != null) {
+            val durationText = timerMatch.groupValues[1].trim()
+            val triggerAt = parseRelativeTime("in $durationText") ?: return null
+            return ScheduledCommand(triggerAt, "alarm", "Timer ($durationText)", raw)
+        }
+
+        // "remind me to <thing> at/in/after <time>"
+        val reminderMatch = Regex("^remind me to (.+?)\\s+(?:at|in|after)\\s+(.+)$", RegexOption.IGNORE_CASE).find(raw)
         if (reminderMatch != null) {
             val what = reminderMatch.groupValues[1].trim()
+            val connector = Regex("\\s+(at|in|after)\\s+", RegexOption.IGNORE_CASE).find(raw.substring(raw.indexOf(what) + what.length))?.groupValues?.get(1)?.lowercase() ?: "at"
             val whenText = reminderMatch.groupValues[2].trim()
-            val triggerAt = parseTimeExpression(whenText) ?: return null
+            val triggerAt = if (connector == "in" || connector == "after") {
+                parseRelativeTime("in $whenText")
+            } else {
+                parseTimeExpression(whenText)
+            } ?: return null
             return ScheduledCommand(triggerAt, "reminder", what, rawText)
         }
 
-        // "call <contact> at <time>"
-        val callMatch = Regex("^call (.+?) at (.+)$", RegexOption.IGNORE_CASE).find(raw)
+        // "call <contact> at/in/after <time>"
+        val callMatch = Regex("^call (.+?)\\s+(at|in|after)\\s+(.+)$", RegexOption.IGNORE_CASE).find(raw)
         if (callMatch != null) {
             val contact = callMatch.groupValues[1].trim()
-            val whenText = callMatch.groupValues[2].trim()
-            val triggerAt = parseTimeExpression(whenText) ?: return null
+            val connector = callMatch.groupValues[2].lowercase()
+            val whenText = callMatch.groupValues[3].trim()
+            val triggerAt = if (connector == "in" || connector == "after") {
+                parseRelativeTime("in $whenText")
+            } else {
+                parseTimeExpression(whenText)
+            } ?: return null
             return ScheduledCommand(triggerAt, "call", contact, rawText)
         }
 
@@ -201,10 +222,27 @@ object ScheduledActionHandler {
         })
     }
 
+    /** Parses relative offsets like "in 5 minutes", "after 2 hours", "in 30 seconds". */
+    private fun parseRelativeTime(raw: String): Long? {
+        val m = Regex(
+            "(?:in|after)\\s+(\\d+)\\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\\b",
+            RegexOption.IGNORE_CASE
+        ).find(raw.trim()) ?: return null
+        val value = m.groupValues[1].toLongOrNull()?.takeIf { it > 0 } ?: return null
+        val unit = m.groupValues[2].lowercase()
+        val deltaMs = when {
+            unit.startsWith("s") -> value * 1_000L
+            unit.startsWith("m") -> value * 60_000L
+            unit.startsWith("h") -> value * 3_600_000L
+            else -> return null
+        }
+        return System.currentTimeMillis() + deltaMs
+    }
+
     /** Parses simple time expressions like "5pm", "5:30pm", "17:00",
-     * optionally with "tomorrow". Returns epoch millis for the next
-     * occurrence of that time, or null if it can't be parsed. */
+     * optionally with "tomorrow", or relative times like "in 10 minutes". */
     private fun parseTimeExpression(whenText: String): Long? {
+        parseRelativeTime(whenText)?.let { return it }
         val tomorrow = whenText.contains("tomorrow")
         val cleaned = whenText.replace("tomorrow", "").trim()
 

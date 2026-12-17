@@ -79,16 +79,70 @@ class HmlAccessibilityService : AccessibilityService() {
     private var lastApproveAt = 0L
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        val pkg = event.packageName?.toString() ?: return
+
+        if (SimChooserApprover.isArmed()) {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastApproveAt >= 500) {
+                lastApproveAt = now
+                mainHandler.postDelayed({ approveSimChooserScreen() }, 250)
+            }
+        }
+
         // Normal actions query the screen on demand. The only thing reacted to here is the
         // short window after the user pressed "Update" in HML: if Android's installer (or the
         // "install unknown apps" page) comes up, tap through it. Best effort only.
-        if (event == null || !UpdateAutoApprover.isArmed()) return
-        val pkg = event.packageName?.toString() ?: return
+        if (!UpdateAutoApprover.isArmed()) return
         if (!UpdateAutoApprover.isInstallerPackage(pkg)) return
         val now = SystemClock.uptimeMillis()
         if (now - lastApproveAt < 700) return
         lastApproveAt = now
         mainHandler.postDelayed({ approveInstallerScreen() }, 350)
+    }
+
+    private fun approveSimChooserScreen() {
+        if (!SimChooserApprover.isArmed()) return
+        val root = rootInActiveWindow ?: return
+        val nodes = ArrayList<AccessibilityNodeInfo>()
+        gatherNodes(root, nodes, 0)
+
+        val allText = nodes.joinToString(" ") { nodeLabel(it).lowercase() }
+        val looksLikeSimDialog = allText.contains("sim 1") || allText.contains("sim1") ||
+            allText.contains("sim 2") || allText.contains("sim2") ||
+            allText.contains("choose sim") || allText.contains("select sim") ||
+            allText.contains("call with") || allText.contains("make call with")
+        if (!looksLikeSimDialog) return
+
+        val wantedSlot = SimChooserApprover.targetSlotIndex
+        val wantedCarrier = SimChooserApprover.targetCarrier?.lowercase()
+        val matchTerms = buildList {
+            if (wantedSlot == 0) { add("sim 1"); add("sim1"); add("slot 1") }
+            if (wantedSlot == 1) { add("sim 2"); add("sim2"); add("slot 2") }
+            if (!wantedCarrier.isNullOrBlank()) add(wantedCarrier)
+        }
+        if (matchTerms.isEmpty()) return
+
+        val candidate = nodes.firstOrNull { node ->
+            val l = nodeLabel(node).lowercase()
+            l.isNotEmpty() && matchTerms.any { l.contains(it) }
+        } ?: return
+
+        var target: AccessibilityNodeInfo? = candidate
+        var depth = 0
+        while (target != null && depth < 5) {
+            if (target.isClickable && target.isEnabled && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                SimChooserApprover.disarm()
+                return
+            }
+            target = target.parent
+            depth++
+        }
+        val bounds = Rect()
+        candidate.getBoundsInScreen(bounds)
+        if (!bounds.isEmpty && performTapAt(bounds.centerX().toFloat(), bounds.centerY().toFloat())) {
+            SimChooserApprover.disarm()
+        }
     }
 
     private fun gatherNodes(node: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo>, depth: Int) {
@@ -151,8 +205,8 @@ class HmlAccessibilityService : AccessibilityService() {
     // APP LAUNCHING
     // ============================================================
 
-    /** Launches an installed user-facing app by its visible label. This is
-     * used as the first step of a larger mission; the agent then takes over
+    /** Launches an installed user-facing app by its visible label or common alias.
+     * This is used as the first step of a larger mission; the agent then takes over
      * inside that app with the accessibility tree. */
     fun launchAppByName(appName: String): Boolean {
         val wanted = appName.trim().lowercase()
@@ -161,15 +215,51 @@ class HmlAccessibilityService : AccessibilityService() {
         val candidates = pm.getInstalledApplications(android.content.pm.PackageManager.GET_META_DATA)
             .mapNotNull { app ->
                 val intent = pm.getLaunchIntentForPackage(app.packageName) ?: return@mapNotNull null
-                app to (pm.getApplicationLabel(app).toString() to intent)
+                Triple(app.packageName, pm.getApplicationLabel(app).toString(), intent)
             }
-        val match = candidates.firstOrNull { it.second.first.lowercase() == wanted }
-            ?: candidates.firstOrNull { it.second.first.lowercase().startsWith(wanted) }
-            ?: candidates.firstOrNull { it.second.first.lowercase().contains(wanted) }
+
+        val aliasPackages: Map<String, List<String>> = mapOf(
+            "chess" to listOf("com.chess", "com.lichess.mobile", "com.chess.chess"),
+            "lichess" to listOf("com.lichess.mobile"),
+            "instagram" to listOf("com.instagram.android"),
+            "whatsapp" to listOf("com.whatsapp", "com.whatsapp.w4b"),
+            "messenger" to listOf("com.facebook.orca"),
+            "facebook" to listOf("com.facebook.katana", "com.facebook.lite"),
+            "telegram" to listOf("org.telegram.messenger", "org.telegram.messenger.web"),
+            "youtube" to listOf("com.google.android.youtube"),
+            "spotify" to listOf("com.spotify.music"),
+            "maps" to listOf("com.google.android.apps.maps"),
+            "chrome" to listOf("com.android.chrome"),
+            "browser" to listOf("com.android.chrome", "org.mozilla.firefox", "com.sec.android.app.sbrowser"),
+            "settings" to listOf("com.android.settings"),
+            "play store" to listOf("com.android.vending"),
+            "playstore" to listOf("com.android.vending"),
+            "phone" to listOf("com.google.android.dialer", "com.samsung.android.dialer", "com.android.dialer"),
+            "dialer" to listOf("com.google.android.dialer", "com.samsung.android.dialer", "com.android.dialer"),
+            "contacts" to listOf("com.google.android.contacts", "com.samsung.android.app.contacts", "com.android.contacts"),
+            "messages" to listOf("com.google.android.apps.messaging", "com.samsung.android.messaging", "com.android.mms"),
+            "gmail" to listOf("com.google.android.gm"),
+            "camera" to listOf("com.google.android.GoogleCamera", "com.sec.android.app.camera", "com.android.camera2"),
+            "gallery" to listOf("com.google.android.apps.photos", "com.sec.android.gallery3d"),
+            "photos" to listOf("com.google.android.apps.photos"),
+            "clock" to listOf("com.google.android.deskclock", "com.sec.android.app.clockpackage", "com.android.deskclock"),
+            "calendar" to listOf("com.google.android.calendar", "com.samsung.android.calendar"),
+            "calculator" to listOf("com.google.android.calculator", "com.sec.android.app.popupcalculator", "com.android.calculator2"),
+            "files" to listOf("com.google.android.apps.nbu.files", "com.google.android.documentsui")
+        )
+
+        val preferredPkgs = aliasPackages[wanted].orEmpty()
+        val match = candidates.firstOrNull { it.second.lowercase() == wanted }
+            ?: candidates.firstOrNull { it.first in preferredPkgs }
+            ?: candidates.firstOrNull { it.second.lowercase().startsWith(wanted) }
+            ?: candidates.firstOrNull { it.second.lowercase().contains(wanted) }
+            ?: candidates.firstOrNull { it.first.lowercase().contains(wanted.replace(" ", "")) }
+            ?: candidates.firstOrNull { it.second.length >= 4 && wanted.contains(it.second.lowercase()) }
             ?: return false
+
         return try {
-            match.second.second.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(match.second.second)
+            match.third.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(match.third)
             true
         } catch (_: Exception) { false }
     }
@@ -179,18 +269,24 @@ class HmlAccessibilityService : AccessibilityService() {
     // ============================================================
 
     /** Returns a flattened, human-readable summary of what's currently
-     * visible on screen — every clickable element's text/description —
-     * so the AI can decide what to tap next. */
+     * visible on screen — interactive controls with normalized coordinates,
+     * switch/check states, and visible text labels — so the AI can read
+     * messages, statuses, and icon buttons accurately. */
     fun describeCurrentScreen(): String {
         val root = rootInActiveWindow ?: return "Nothing readable is currently on screen."
-        val elements = mutableListOf<String>()
-        collectElements(root, elements)
         val dm = resources.displayMetrics
-        val header = "package=${root.packageName} screen=${dm.widthPixels}x${dm.heightPixels}"
-        return if (elements.isEmpty()) {
+        val w = dm.widthPixels.coerceAtLeast(1)
+        val h = dm.heightPixels.coerceAtLeast(1)
+        val interactive = mutableListOf<String>()
+        val texts = mutableListOf<String>()
+        collectElementsRich(root, interactive, texts, w, h, 0)
+        val kb = if (keyboardTop() != null) "open" else "closed"
+        val header = "package=${root.packageName} screen=${w}x${h} keyboard=$kb"
+        val combined = interactive + texts.take(70)
+        return if (combined.isEmpty()) {
             "$header\nThe current screen has no readable text. Use the screenshot and tap_point."
         } else {
-            "$header\n" + elements.joinToString("\n")
+            "$header\n" + combined.joinToString("\n")
         }
     }
 
@@ -227,14 +323,35 @@ class HmlAccessibilityService : AccessibilityService() {
                                 result.hardwareBuffer, result.colorSpace
                             )
                             if (bitmap == null) {
+                                result.hardwareBuffer.close()
                                 callback(null)
                                 return
                             }
                             val softwareBitmap = bitmap.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                            bitmap.recycle()
                             result.hardwareBuffer.close()
+                            if (softwareBitmap == null) {
+                                callback(null)
+                                return
+                            }
+
+                            val maxDim = 1024
+                            val w = softwareBitmap.width
+                            val h = softwareBitmap.height
+                            val scaled = if (w > maxDim || h > maxDim) {
+                                val scale = maxDim.toFloat() / maxOf(w, h)
+                                val nw = (w * scale).toInt().coerceAtLeast(1)
+                                val nh = (h * scale).toInt().coerceAtLeast(1)
+                                android.graphics.Bitmap.createScaledBitmap(softwareBitmap, nw, nh, true)
+                            } else {
+                                softwareBitmap
+                            }
 
                             val outputStream = java.io.ByteArrayOutputStream()
-                            softwareBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, outputStream)
+                            scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 75, outputStream)
+                            if (scaled !== softwareBitmap) scaled.recycle()
+                            softwareBitmap.recycle()
+
                             val base64 = android.util.Base64.encodeToString(
                                 outputStream.toByteArray(), android.util.Base64.NO_WRAP
                             )
@@ -283,25 +400,59 @@ class HmlAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun collectElements(node: AccessibilityNodeInfo, out: MutableList<String>, depth: Int = 0) {
-        if (depth > 25) return // guard against unexpectedly deep trees
+    private fun collectElementsRich(
+        node: AccessibilityNodeInfo,
+        interactive: MutableList<String>,
+        texts: MutableList<String>,
+        screenW: Int,
+        screenH: Int,
+        depth: Int
+    ) {
+        if (depth > 30 || (interactive.size + texts.size) > 350) return
+        if (!node.isVisibleToUser) return
 
-        val text = node.text?.toString()?.trim()
-        val desc = node.contentDescription?.toString()?.trim()
+        val text = node.text?.toString()?.trim().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        val hint = node.hintText?.toString()?.trim().orEmpty()
+        val shortId = node.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty()
         val label = when {
-            !text.isNullOrEmpty() -> text
-            !desc.isNullOrEmpty() -> desc
-            else -> null
+            text.isNotEmpty() -> text
+            desc.isNotEmpty() -> desc
+            hint.isNotEmpty() -> hint
+            else -> ""
         }
 
-        if (label != null && (node.isClickable || node.isEditable)) {
-            val kind = if (node.isEditable) "field" else "button"
-            out.add("- [$kind] \"$label\"")
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        val cx = (bounds.exactCenterX() / screenW).coerceIn(0f, 1f)
+        val cy = (bounds.exactCenterY() / screenH).coerceIn(0f, 1f)
+        val coord = String.format(java.util.Locale.US, "@(%.2f,%.2f)", cx, cy)
+
+        when {
+            node.isEditable -> {
+                val focusTag = if (node.isFocused) " focused" else ""
+                val display = label.ifEmpty { if (shortId.isNotEmpty()) "#$shortId" else "input" }
+                interactive.add("- [field$focusTag] \"$display\" $coord")
+            }
+            node.isCheckable && node.isClickable -> {
+                val state = if (node.isChecked) "on" else "off"
+                val display = label.ifEmpty { if (shortId.isNotEmpty()) "#$shortId" else "toggle" }
+                interactive.add("- [switch:$state] \"$display\" $coord")
+            }
+            node.isClickable -> {
+                val display = label.ifEmpty { if (shortId.isNotEmpty()) "#$shortId" else "" }
+                if (display.isNotEmpty()) {
+                    interactive.add("- [button] \"$display\" $coord")
+                }
+            }
+            label.isNotEmpty() -> {
+                texts.add("- [text] \"${label.take(140)}\"")
+            }
         }
 
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            collectElements(child, out, depth + 1)
+            collectElementsRich(child, interactive, texts, screenW, screenH, depth + 1)
             child.recycle()
         }
     }
@@ -315,8 +466,12 @@ class HmlAccessibilityService : AccessibilityService() {
      * something was found and tapped. */
     fun tapByText(label: String): Boolean {
         val root = rootInActiveWindow ?: return false
-        val wanted = label.trim().lowercase()
-        if (wanted.isEmpty()) return false
+        val wantedRaw = label.trim()
+        if (wantedRaw.isEmpty()) return false
+        if (wantedRaw.startsWith("#") && wantedRaw.length > 1) {
+            if (tapByResourceId(wantedRaw.substring(1))) return true
+        }
+        val wanted = wantedRaw.lowercase()
         val target = findBestNode(root, wanted) ?: return false
         // Prefer the app's accessibility click action. This is more reliable for
         // Messenger/WhatsApp Send controls than guessing screen coordinates.
@@ -331,6 +486,54 @@ class HmlAccessibilityService : AccessibilityService() {
         val bounds = Rect()
         target.getBoundsInScreen(bounds)
         return performTapAt(bounds.centerX().toFloat(), bounds.centerY().toFloat())
+    }
+
+    fun tapByResourceId(idPart: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val q = idPart.lowercase()
+        fun walk(node: AccessibilityNodeInfo, depth: Int): AccessibilityNodeInfo? {
+            if (depth > 30) return null
+            if (node.isVisibleToUser) {
+                val res = node.viewIdResourceName?.lowercase().orEmpty()
+                if (res.endsWith("/$q") || res == q || res.contains(q)) return node
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                val found = walk(child, depth + 1)
+                if (found != null) return found
+            }
+            return null
+        }
+        val target = walk(root, 0) ?: return false
+        if (target.isClickable && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+        var parent = target.parent
+        var depth = 0
+        while (parent != null && depth < 4) {
+            if (parent.isClickable && parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            parent = parent.parent
+            depth++
+        }
+        val bounds = Rect()
+        target.getBoundsInScreen(bounds)
+        return performTapAt(bounds.centerX().toFloat(), bounds.centerY().toFloat())
+    }
+
+    fun longPressByText(label: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val wanted = label.trim().lowercase()
+        if (wanted.isEmpty()) return false
+        val target = findBestNode(root, wanted) ?: return false
+        if (target.isLongClickable && target.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) return true
+        var parent = target.parent
+        var depth = 0
+        while (parent != null && depth < 4) {
+            if (parent.isLongClickable && parent.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) return true
+            parent = parent.parent
+            depth++
+        }
+        val bounds = Rect()
+        target.getBoundsInScreen(bounds)
+        return performLongPressAt(bounds.centerX().toFloat(), bounds.centerY().toFloat())
     }
 
     private fun findBestNode(root: AccessibilityNodeInfo, wanted: String): AccessibilityNodeInfo? {
@@ -420,6 +623,15 @@ class HmlAccessibilityService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
+    fun performLongPressAt(x: Float, y: Float, durationMs: Long = 650): Boolean {
+        val path = Path()
+        path.moveTo(x, y)
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
     fun performSwipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 300): Boolean {
         val path = Path()
         path.moveTo(startX, startY)
@@ -428,6 +640,18 @@ class HmlAccessibilityService : AccessibilityService() {
             .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
             .build()
         return dispatchGesture(gesture, null, null)
+    }
+
+    fun scrollLeft(): Boolean {
+        val metrics = resources.displayMetrics
+        val y = metrics.heightPixels * 0.45f
+        return performSwipe(metrics.widthPixels * 0.8f, y, metrics.widthPixels * 0.2f, y, 300)
+    }
+
+    fun scrollRight(): Boolean {
+        val metrics = resources.displayMetrics
+        val y = metrics.heightPixels * 0.45f
+        return performSwipe(metrics.widthPixels * 0.2f, y, metrics.widthPixels * 0.8f, y, 300)
     }
 
     /** Top edge of the on-screen keyboard, or null when it isn't showing. */
@@ -499,5 +723,25 @@ class HmlAccessibilityService : AccessibilityService() {
 
     fun goHome(): Boolean {
         return performGlobalAction(GLOBAL_ACTION_HOME)
+    }
+
+    fun openRecents(): Boolean {
+        return performGlobalAction(GLOBAL_ACTION_RECENTS)
+    }
+
+    fun openNotifications(): Boolean {
+        return performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+    }
+
+    fun openQuickSettings(): Boolean {
+        return performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+    }
+
+    fun lockScreen(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+        } else {
+            false
+        }
     }
 }

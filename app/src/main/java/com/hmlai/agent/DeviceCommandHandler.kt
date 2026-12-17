@@ -5,11 +5,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.provider.ContactsContract
-import android.telecom.TelecomManager
+import android.provider.Settings
+import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import okhttp3.Call
 import okhttp3.Callback
@@ -52,11 +54,29 @@ object DeviceCommandHandler {
             return CommandResult(true, takeScreenshot())
         }
 
-        // --- Phone call ---
-        val callTarget = extractCallTarget(text)
-        if (callTarget != null) {
-            return CommandResult(true, placeCall(context, callTarget))
+        // --- Volume / Ringer / Media ---
+        handleAudioOrMediaCommand(context, text)?.let { return CommandResult(true, it) }
+
+        // --- Settings pages ---
+        handleSettingsShortcut(context, text)?.let { return CommandResult(true, it) }
+
+        // --- Phone call (supports SIM 1 / SIM 2 / carrier & direct numbers) ---
+        val callReq = SimCallHelper.parseCallRequest(rawText.trim())
+        if (callReq != null) {
+            return CommandResult(
+                true,
+                SimCallHelper.placeCall(
+                    context,
+                    callReq.target,
+                    callReq.simSlotIndex,
+                    callReq.carrierQuery,
+                    callReq.rawSimLabel
+                )
+            )
         }
+
+        // --- Direct email when an email address is provided ---
+        handleDirectEmail(context, rawText.trim())?.let { return CommandResult(true, it) }
 
         // --- Open a website (checked before generic app-open since
         // "open youtube.com" should open a URL, not search for an app
@@ -123,7 +143,26 @@ object DeviceCommandHandler {
             }
 
             val result = when (classification.type) {
-                "call" -> CommandResult(true, placeCall(context, classification.target))
+                "call" -> {
+                    val fromRaw = SimCallHelper.parseCallRequest(rawText)
+                    val parsed = if (fromRaw != null && (fromRaw.simSlotIndex != null || !fromRaw.carrierQuery.isNullOrBlank())) {
+                        fromRaw
+                    } else {
+                        val split = SimCallHelper.splitTargetAndSim(classification.target)
+                        if (split.simSlotIndex != null || !split.carrierQuery.isNullOrBlank()) split
+                        else ParsedCallRequest(classification.target)
+                    }
+                    CommandResult(
+                        true,
+                        SimCallHelper.placeCall(
+                            context,
+                            parsed.target,
+                            parsed.simSlotIndex,
+                            parsed.carrierQuery,
+                            parsed.rawSimLabel
+                        )
+                    )
+                }
                 "sms" -> CommandResult(true, openSms(context, classification.target, classification.messageText))
                 "whatsapp" -> CommandResult(true, openWhatsAppChat(context, classification.target, classification.messageText))
                 "flashlight_on" -> CommandResult(true, setFlashlight(context, true))
@@ -262,60 +301,127 @@ object DeviceCommandHandler {
     }
 
     // ============================================================
-    // PHONE CALL
+    // VOLUME / RINGER / MEDIA / SETTINGS / EMAIL
     // ============================================================
 
-    /** Returns the contact name to call if this message is a call command,
-     * or null if it isn't one. */
-    private fun extractCallTarget(text: String): String? {
-        val patterns = listOf(
-            Regex("^call\\s+(.+)$"),
-            Regex("^phone\\s+(.+)$"),
-            Regex("^dial\\s+(.+)$"),
-            Regex("^(.+)\\s+ke call koro$"),
-            Regex("^(.+)\\s+k call koro$")
-        )
-        for (pattern in patterns) {
-            val match = pattern.find(text)
-            if (match != null) {
-                return match.groupValues[1].trim()
-            }
-        }
-        return null
-    }
-
-    private fun placeCall(context: Context, contactName: String): String {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            return "I need Phone Call permission to call \"$contactName\". Please grant it in app settings."
-        }
-
-        return when (val resolution = ContactResolver.resolve(context, contactName)) {
-            is ContactResolution.PermissionDenied ->
-                "I need Contacts permission to find \"$contactName\". Please grant it in app settings."
-
-            is ContactResolution.NotFound ->
-                "I couldn't find a contact named \"$contactName\" on this phone."
-
-            is ContactResolution.Ambiguous -> {
-                val names = resolution.matches.joinToString(", ") { it.name }
-                "I found more than one contact matching \"$contactName\": $names. " +
-                    "Try the exact saved name instead so I know which one you mean."
-            }
-
-            is ContactResolution.Found -> {
-                val contact = resolution.contact
+    private fun handleAudioOrMediaCommand(context: Context, text: String): String? {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
+        return when {
+            text in listOf("mute", "mute phone", "silent mode", "turn on silent", "silence phone") -> {
                 try {
-                    val telecomManager = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
-                    val uri = Uri.fromParts("tel", contact.phoneNumber, null)
-                    @Suppress("MissingPermission")
-                    telecomManager.placeCall(uri, null)
-                    "📞 Calling ${contact.name} (${contact.phoneNumber})..."
-                } catch (e: Exception) {
-                    "Couldn't place the call: ${e.message}"
+                    audio.ringerMode = AudioManager.RINGER_MODE_SILENT
+                    "🔇 Phone set to silent mode."
+                } catch (_: SecurityException) {
+                    try {
+                        audio.ringerMode = AudioManager.RINGER_MODE_VIBRATE
+                        "📳 Silent mode needs Do Not Disturb access, so I switched to vibrate mode."
+                    } catch (_: Exception) {
+                        "I need Do Not Disturb access in Android Settings to silence the phone."
+                    }
                 }
             }
+            text in listOf("vibrate", "vibrate mode", "turn on vibrate") -> {
+                try {
+                    audio.ringerMode = AudioManager.RINGER_MODE_VIBRATE
+                    "📳 Phone set to vibrate mode."
+                } catch (e: Exception) {
+                    "Couldn't switch to vibrate: ${e.message}"
+                }
+            }
+            text in listOf("unmute", "normal mode", "ring mode", "sound on") -> {
+                try {
+                    audio.ringerMode = AudioManager.RINGER_MODE_NORMAL
+                    "🔔 Phone ringer restored to normal."
+                } catch (e: Exception) {
+                    "Couldn't unmute: ${e.message}"
+                }
+            }
+            text.contains("volume up") || text.contains("increase volume") || text.contains("louder") -> {
+                val stream = if (text.contains("ring")) AudioManager.STREAM_RING else AudioManager.STREAM_MUSIC
+                audio.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                "🔊 Volume turned up."
+            }
+            text.contains("volume down") || text.contains("decrease volume") || text.contains("quieter") || text.contains("lower volume") -> {
+                val stream = if (text.contains("ring")) AudioManager.STREAM_RING else AudioManager.STREAM_MUSIC
+                audio.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                "🔉 Volume turned down."
+            }
+            text in listOf("max volume", "full volume") -> {
+                val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                audio.setStreamVolume(AudioManager.STREAM_MUSIC, max, AudioManager.FLAG_SHOW_UI)
+                "🔊 Media volume set to maximum."
+            }
+            text in listOf("pause music", "pause song", "stop music", "pause media") -> {
+                dispatchMediaKey(audio, KeyEvent.KEYCODE_MEDIA_PAUSE)
+                "⏸️ Paused playback."
+            }
+            text in listOf("resume music", "resume song", "continue music", "play/pause") -> {
+                dispatchMediaKey(audio, KeyEvent.KEYCODE_MEDIA_PLAY)
+                "▶️ Resumed playback."
+            }
+            text in listOf("next song", "next track", "skip song", "skip track") -> {
+                dispatchMediaKey(audio, KeyEvent.KEYCODE_MEDIA_NEXT)
+                "⏭️ Skipped to next track."
+            }
+            text in listOf("previous song", "previous track", "prev song") -> {
+                dispatchMediaKey(audio, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+                "⏮️ Went to previous track."
+            }
+            else -> null
+        }
+    }
+
+    private fun dispatchMediaKey(audio: AudioManager, keyCode: Int) {
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+    }
+
+    private fun handleSettingsShortcut(context: Context, text: String): String? {
+        val action = when {
+            text.matches(Regex("^(?:open\\s+)?(?:wi-?fi|internet)\\s+settings$")) ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Settings.Panel.ACTION_INTERNET_CONNECTIVITY
+                else Settings.ACTION_WIFI_SETTINGS
+            text.matches(Regex("^(?:open\\s+)?bluetooth\\s+settings$")) -> Settings.ACTION_BLUETOOTH_SETTINGS
+            text.matches(Regex("^(?:open\\s+)?display\\s+settings$")) -> Settings.ACTION_DISPLAY_SETTINGS
+            text.matches(Regex("^(?:open\\s+)?sound\\s+settings$")) -> Settings.ACTION_SOUND_SETTINGS
+            text.matches(Regex("^(?:open\\s+)?battery\\s+settings$")) -> Intent.ACTION_POWER_USAGE_SUMMARY
+            text.matches(Regex("^(?:open\\s+)?location\\s+settings$")) -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+            text.matches(Regex("^(?:open\\s+)?accessibility\\s+settings$")) -> Settings.ACTION_ACCESSIBILITY_SETTINGS
+            text.matches(Regex("^(?:open\\s+)?overlay\\s+settings$")) -> Settings.ACTION_MANAGE_OVERLAY_PERMISSION
+            text.matches(Regex("^(?:open\\s+)?app\\s+settings$")) -> Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+            else -> null
+        } ?: return null
+
+        return try {
+            val intent = Intent(action).apply {
+                if (action == Settings.ACTION_APPLICATION_DETAILS_SETTINGS || action == Settings.ACTION_MANAGE_OVERLAY_PERMISSION) {
+                    data = Uri.parse("package:${context.packageName}")
+                }
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            "⚙️ Opening Settings..."
+        } catch (e: Exception) {
+            "Couldn't open that settings screen: ${e.message}"
+        }
+    }
+
+    private fun handleDirectEmail(context: Context, raw: String): String? {
+        val m = Regex(
+            "^(?:send\\s+(?:an\\s+)?)?email\\s+(?:to\\s+)?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,})(?:\\s+(?:saying|about|with|:)\\s+(.+))?$",
+            RegexOption.IGNORE_CASE
+        ).find(raw) ?: return null
+        val address = m.groupValues[1].trim()
+        val body = m.groupValues[2].trim()
+        return try {
+            val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:$address")).apply {
+                if (body.isNotEmpty()) putExtra(Intent.EXTRA_TEXT, body)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            "✉️ Opening email composer to $address..."
+        } catch (e: Exception) {
+            "Couldn't open an email app: ${e.message}"
         }
     }
 

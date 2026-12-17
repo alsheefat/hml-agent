@@ -46,7 +46,25 @@ object DeviceAwareness {
             put("local_hour", now.get(java.util.Calendar.HOUR_OF_DAY))
             put("local_minute", now.get(java.util.Calendar.MINUTE))
             put("day_of_week", now.get(java.util.Calendar.DAY_OF_WEEK))
+            put("accessibility_running", HmlAccessibilityService.isRunning())
+            put("sims", org.json.JSONArray(SimCallHelper.describeAvailableSims(context)))
             put("target_apps", installedTargetApps(context))
+            put("installed_apps", org.json.JSONArray(listLaunchableAppLabels(context)))
+        }
+    }
+
+    private fun listLaunchableAppLabels(context: Context): List<String> {
+        return try {
+            val pm = context.packageManager
+            pm.getInstalledApplications(PackageManager.GET_META_DATA)
+                .filter { pm.getLaunchIntentForPackage(it.packageName) != null }
+                .map { pm.getApplicationLabel(it).toString().trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .sorted()
+                .take(60)
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 

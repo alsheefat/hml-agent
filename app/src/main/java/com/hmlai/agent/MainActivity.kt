@@ -420,6 +420,7 @@ class MainActivity : AppCompatActivity() {
     private fun requestDevicePermissionsIfNeeded() {
         val permissions = mutableListOf(
             Manifest.permission.CALL_PHONE,
+            Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.READ_CONTACTS,
             Manifest.permission.CAMERA,
             Manifest.permission.SEND_SMS,
@@ -1179,6 +1180,24 @@ class MainActivity : AppCompatActivity() {
         // Scheduled/delayed commands ("remind me to X at 5pm", "call mom
         // at 6:30") are checked next, since they use their own time-
         // parsing syntax that shouldn't fall through to plain commands.
+        val localSchedule = ScheduledActionHandler.tryParse(text)
+            ?: ScheduledActionHandler.tryParseAutonomous(text)
+        if (localSchedule != null) {
+            val confirmation = ScheduledActionHandler.schedule(this, localSchedule)
+            replaceMessage(convId, thinkingIndex, confirmation)
+            return
+        }
+
+        // Fast local hardware/telephony/settings commands run immediately without waiting
+        // on a network classification round-trip (unless the message contains time cues).
+        if (!hasSchedulingCue(text)) {
+            val localCmd = DeviceCommandHandler.tryHandle(this, text)
+            if (localCmd.handled) {
+                replaceMessage(convId, thinkingIndex, localCmd.responseText)
+                return
+            }
+        }
+
         ScheduledActionHandler.tryParseWithAiFallback(text) { scheduledCommand ->
             if (scheduledCommand != null) {
                 val confirmation = ScheduledActionHandler.schedule(this, scheduledCommand)
@@ -1197,31 +1216,52 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun hasSchedulingCue(raw: String): Boolean {
+        val t = raw.lowercase()
+        return Regex(
+            "\\b(\\d{1,2}:\\d{2}|am|pm|tomorrow|tonight|morning|evening|night|kal|shokal|dupur|bikal|rat|tay|baje|remind|alarm|timer|schedule|after\\s+\\d+|in\\s+\\d+\\s*(?:sec|min|hour|hr))\\b"
+        ).containsMatchIn(t)
+    }
+
     private fun isAutonomousControlRequest(text: String): Boolean {
         val t = text.trim().lowercase()
 
         val explicitTriggers = listOf(
             "control my screen", "control the screen", "take control",
-            "do this for me on", "automate", "autonomously"
+            "do this for me on", "automate", "autonomously",
+            "instead of me", "on my behalf", "play instead"
         )
         if (explicitTriggers.any { t.contains(it) }) return true
+
+        if (CreativeMessageComposer.extract(text) != null) return true
 
         // Real-world goals that require opening an app and then continuing inside it.
         val actionTriggers = listOf(
             "play ", "watch ", "send ", "message ", "text ", "tell ", "reply ",
+            "wish ", "congratulate ", "greet ", "comment ", "like ", "react ",
             "dm ", "post ", "search youtube", "find on youtube", "scroll to ",
             "tap ", "share ", "follow ", "upload ", "download ", "install ",
+            "book ", "order ", "turn on wi-fi", "turn off wi-fi", "turn on wifi",
+            "turn off wifi", "turn on bluetooth", "turn off bluetooth",
+            "clear notifications", "check my ",
             "chess", "play chess", "the match", "full match", "entire match",
             "finish the game", "finish the match", "keep playing", "win the",
             "lichess", "ludo", "carrom", "free fire", "pubg"
         )
         if (actionTriggers.any { t.contains(it) }) return true
 
-        val appTargets = listOf("instagram", "whatsapp", "telegram", "facebook", "youtube", "messenger")
-        val appActionWords = listOf("send", "message", "open", "play", "watch", "search", "find", "post", "reply", "tell")
+        val appTargets = listOf(
+            "instagram", "insta", "whatsapp", "telegram", "facebook", "youtube",
+            "messenger", "gmail", "spotify", "maps", "chrome", "play store", "settings"
+        )
+        val appActionWords = listOf(
+            "send", "message", "open", "play", "watch", "search", "find", "post",
+            "reply", "tell", "wish", "greet", "congratulate", "dm", "comment",
+            "like", "check", "follow", "order", "book"
+        )
         if (appTargets.any { t.contains(it) } && appActionWords.any { t.contains(it) }) return true
 
-        val compoundPattern = Regex("^(open|launch)\\s+.+?\\s+(and|then)\\s+.+")
+        val compoundPattern = Regex("^(open|launch|call)\\s+.+?\\s+(and|then)\\s+.+")
         return compoundPattern.containsMatchIn(t)
     }
 
@@ -1280,6 +1320,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         replaceMessage(convId, thinkingIndex, "🤖 Taking control to work on this...", persist = false)
+        OverlayBubble.setOnStopRequested {
+            runOnUiThread {
+                activeTaskRunner?.cancel()
+                activeTaskRunner = null
+                activeMissionGoal = null
+            }
+        }
         OverlayBubble.show(this, "Working on it...")
         showTaskCard()
 
@@ -1291,18 +1338,27 @@ class MainActivity : AppCompatActivity() {
                 updateTaskCard(status)
             },
             onConfirmationRequired = { action, target, resume ->
-                runOnUiThread {
-                    MaterialAlertDialogBuilder(this)
-                        .setTitle(R.string.agent_confirmation_title)
-                        .setMessage(getString(R.string.agent_confirmation_message, action, target))
-                        .setNegativeButton(R.string.agent_confirmation_stop) { _, _ ->
-                            activeTaskRunner?.cancel()
-                        }
-                        .setPositiveButton(R.string.agent_confirmation_allow) { _, _ ->
-                            resume()
-                        }
-                        .setCancelable(false)
-                        .show()
+                val shownOverApp = OverlayBubble.showConfirmation(
+                    context = this,
+                    action = action,
+                    target = target,
+                    onAllow = { resume() },
+                    onStop = { activeTaskRunner?.cancel() }
+                )
+                if (!shownOverApp) {
+                    runOnUiThread {
+                        MaterialAlertDialogBuilder(this)
+                            .setTitle(R.string.agent_confirmation_title)
+                            .setMessage(getString(R.string.agent_confirmation_message, action, target))
+                            .setNegativeButton(R.string.agent_confirmation_stop) { _, _ ->
+                                activeTaskRunner?.cancel()
+                            }
+                            .setPositiveButton(R.string.agent_confirmation_allow) { _, _ ->
+                                resume()
+                            }
+                            .setCancelable(false)
+                            .show()
+                    }
                 }
             },
             onFinished = { finalMessage ->
@@ -1411,8 +1467,10 @@ class MainActivity : AppCompatActivity() {
                 put("capabilities", JSONArray(listOf(
                     "conversation", "context_followups", "memory", "google_drive_history",
                     "scheduled_tasks", "screen_control", "accessibility", "screenshot_vision",
-                    "tap_point", "play_store_install", "website_install", "chess_play",
-                    "multimodal_attachments", "cross_app_missions", "recovery", "verification"
+                    "tap_point", "tap_sequence", "long_press", "drag", "play_store_install",
+                    "website_install", "chess_play", "multi_sim_calling", "creative_dm_composition",
+                    "instagram_dm", "floating_partner_overlay", "multimodal_attachments",
+                    "cross_app_missions", "recovery", "verification"
                 )))
                 put("behavior", "You are HML, a phone-resident agent that understands the full request before acting. Work out where a thing lives (Play Store vs an official website) before you touch the screen. React naturally to emotion and context. For ordinary conversational messages, acknowledge or react before the useful answer when reaction_required is true. Never force a reaction into a command or mission. Resolve it/that/this/the second one from context. For missions use understand -> choose the source -> plan -> act -> observe the real screen -> verify -> recover -> finish. Never invent success. If the user deletes the app, their Google-backed history is restored on the next Google sign-in.")
             })
@@ -1427,8 +1485,10 @@ class MainActivity : AppCompatActivity() {
         val t = text.trim().lowercase(Locale.getDefault())
         if (t.isBlank()) return false
         val commandPrefixes = listOf(
-            "open ", "launch ", "play ", "search ", "find ", "call ", "message ",
+            "open ", "launch ", "play ", "search ", "find ", "call ", "dial ", "message ",
             "send ", "set ", "remind ", "schedule ", "turn on ", "turn off ",
+            "wish ", "congratulate ", "greet ", "dm ", "reply ", "comment ",
+            "mute ", "unmute ", "pause ", "resume ",
             "take a screenshot", "screenshot", "go to ", "start ", "download ",
             "delete ", "rename ", "pin ", "share "
         )

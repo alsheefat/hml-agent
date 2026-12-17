@@ -7,9 +7,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
-import android.telecom.TelecomManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
@@ -177,26 +175,16 @@ class ScheduledActionReceiver : BroadcastReceiver() {
     }
 
     private fun placeScheduledCall(context: Context, contactName: String) {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            showReminderNotification(context, "Tried to call $contactName but Call permission isn't granted.")
-            return
-        }
-
-        val phoneNumber = ContactResolver.findPhoneNumberForContact(context, contactName)
-        if (phoneNumber == null) {
-            showReminderNotification(context, "Tried to call $contactName but couldn't find that contact.")
-            return
-        }
-
-        try {
-            val telecomManager = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
-            val uri = Uri.fromParts("tel", phoneNumber, null)
-            @Suppress("MissingPermission")
-            telecomManager.placeCall(uri, null)
-        } catch (e: Exception) {
-            showReminderNotification(context, "Tried to call $contactName but something went wrong.")
+        val parsed = SimCallHelper.splitTargetAndSim(contactName)
+        val result = SimCallHelper.placeCall(
+            context,
+            parsed.target,
+            parsed.simSlotIndex,
+            parsed.carrierQuery,
+            parsed.rawSimLabel
+        )
+        if (!result.startsWith("📞")) {
+            showReminderNotification(context, result)
         }
     }
 }

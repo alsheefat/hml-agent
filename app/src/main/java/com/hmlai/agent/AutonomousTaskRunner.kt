@@ -90,6 +90,22 @@ class AutonomousTaskRunner(
             historyWindow = 12
         }
 
+        val creative = CreativeMessageComposer.extract(goal)
+        if (creative != null) {
+            onStatusUpdate("Composing message for ${creative.recipient}")
+            CreativeMessageComposer.composeMessage(context, creative) { composed ->
+                mainHandler.post {
+                    if (cancelled || finished) return@post
+                    val enrichedGoal = "$goal\nExact message to send: \"$composed\""
+                    runQuickSkill(
+                        enrichedGoal,
+                        MessageSkill(creative.app, creative.recipient, composed)
+                    )
+                }
+            }
+            return
+        }
+
         val skill = QuickSkills.match(goal)
         if (skill != null) {
             runQuickSkill(goal, skill)
@@ -155,7 +171,14 @@ class AutonomousTaskRunner(
             "telegram" in lower -> "telegram"
             "facebook" in lower -> "facebook"
             "messenger" in lower -> "messenger"
+            "gmail" in lower || "email" in lower -> "gmail"
+            "spotify" in lower -> "spotify"
             "maps" in lower || "directions" in lower || "navigate" in lower -> "maps"
+            "play store" in lower || "playstore" in lower -> "play store"
+            "settings" in lower || "wi-fi" in lower || "wifi" in lower || "bluetooth" in lower -> "settings"
+            "chrome" in lower || "browser" in lower -> "chrome"
+            "clock" in lower || "alarm" in lower -> "clock"
+            "camera" in lower -> "camera"
             "call " in lower || "dial " in lower || "phone " in lower -> "phone"
             "free fire" in lower || "freefire" in lower -> "free fire"
             "pubg" in lower -> "pubg"
@@ -335,12 +358,16 @@ class AutonomousTaskRunner(
             put("device_context", DeviceAwareness.snapshot(context))
             put("semantic_context", CommandSemantics.parse(goal))
             put("execution_rules", buildString {
-                append("Read the screen and screenshot before every action. ")
-                append("Supported actions: tap, tap_point, type, scroll_down, scroll_up, back, wait, swipe, launch_app, verify, done, ime_action. ")
-                append("tap_point target is \"x,y\" as fractions of the screen (0 to 1) or absolute pixels. ")
-                append("wait target is milliseconds (300-8000). Use wait when the opponent is thinking or a loading spinner is visible. ")
-                append("swipe target is \"x1,y1,x2,y2\" in 0..1 fractions. ")
-                append("For chess: tap piece then destination square. For free fire / battle games: only play if the user is already in a match UI; do not purchase or chat. ")
+                append("Read the screen and screenshot before every action. Elements include @(x,y) normalized coordinates. ")
+                append("Supported actions: tap, tap_point, tap_sequence, long_press, type, swipe, drag, ")
+                append("scroll_down, scroll_up, scroll_left, scroll_right, back, home, recents, ")
+                append("notifications, quick_settings, wait, launch_app, open_url, call, verify, done, ime_action. ")
+                append("tap_point target is \"x,y\" (0..1 fractions) or \"x1,y1 -> x2,y2\" for two quick taps (great for chess piece -> destination). ")
+                append("long_press target is \"x,y\" or visible element text. ")
+                append("wait target is milliseconds (300-8000). Use wait when the opponent is thinking or loading. ")
+                append("swipe/drag target is \"x1,y1,x2,y2\" in 0..1 fractions. ")
+                append("For chess: tap piece then destination square (or use tap_sequence \"x1,y1 -> x2,y2\" or drag). If promotion appears, tap Queen. ")
+                append("For Instagram DM: try Messages/Direct icon at top-right first, or bottom Search -> Accounts -> Profile -> Message. ")
                 append("Never invent success. Never claim GAME_OVER unless the result UI is visible.")
             })
             if (screenshotBase64 != null) put("screenshot", screenshotBase64)
@@ -412,6 +439,29 @@ class AutonomousTaskRunner(
                                 val ok = service.launchAppByName(app)
                                 recordOutcomeAndContinue(goal, history, if (ok) "Opened $app" else "Couldn't open $app", ok, 1200)
                             }
+                            "open_url", "browse", "url" -> {
+                                val rawUrl = target.trim()
+                                val url = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) rawUrl else "https://$rawUrl"
+                                onStatusUpdate("Opening link")
+                                val ok = try {
+                                    val i = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    service.startActivity(i)
+                                    true
+                                } catch (_: Exception) {
+                                    false
+                                }
+                                recordOutcomeAndContinue(goal, history, if (ok) "Opened URL $url" else "Failed to open URL $url", ok, 1400)
+                            }
+                            "call" -> {
+                                val parsed = SimCallHelper.splitTargetAndSim(target.ifBlank { goal })
+                                onStatusUpdate("Calling ${parsed.target}")
+                                val callMsg = SimCallHelper.placeCall(
+                                    context, parsed.target, parsed.simSlotIndex, parsed.carrierQuery, parsed.rawSimLabel
+                                )
+                                val ok = callMsg.startsWith("📞")
+                                recordOutcomeAndContinue(goal, history, callMsg, ok, 1200)
+                            }
                             "wait", "sleep" -> {
                                 val delay = target.toLongOrNull()?.coerceIn(300L, 8000L)
                                     ?: if (fullMatch) 2000L else 1000L
@@ -425,23 +475,39 @@ class AutonomousTaskRunner(
                                     }
                                 }, delay)
                             }
-                            "swipe" -> {
-                                onStatusUpdate("Swiping")
-                                val ok = swipeNormalized(service, target)
+                            "swipe", "drag" -> {
+                                val dur = if (action == "drag") 500L else 350L
+                                onStatusUpdate(if (action == "drag") "Dragging" else "Swiping")
+                                val ok = swipeNormalized(service, target, dur)
                                 recordOutcomeAndContinue(
                                     goal, history,
-                                    if (ok) "Swiped $target" else "Could not parse swipe $target",
-                                    ok, 700
+                                    if (ok) "${action.replaceFirstChar { it.uppercase() }} $target" else "Could not parse $action $target",
+                                    ok, 750
                                 )
                             }
-                            "tap_point", "tap_xy", "click_point" -> {
-                                onStatusUpdate(if (fullMatch) "Playing · board tap" else "Tapping a point")
-                                val ok = tapNormalized(service, target)
-                                if (ok && (fullMatch || ongoingGame)) movesPlayed++
+                            "tap_point", "tap_xy", "click_point", "tap_sequence", "chess_move" -> {
+                                onStatusUpdate(if (fullMatch) "Playing · board move" else "Tapping screen")
+                                tapSequenceNormalized(service, target) { ok, tappedCount ->
+                                    if (ok && (fullMatch || ongoingGame)) movesPlayed++
+                                    recordOutcomeAndContinue(
+                                        goal, history,
+                                        if (ok) "Tapped $tappedCount point(s): $target (moves=$movesPlayed)"
+                                        else "Could not parse tap point $target",
+                                        ok, if (fullMatch) 800 else 700
+                                    )
+                                }
+                            }
+                            "long_press", "long_click" -> {
+                                onStatusUpdate("Long pressing · $target")
+                                val ok = if (parsePoint(target) != null) {
+                                    longPressNormalized(service, target)
+                                } else {
+                                    service.longPressByText(target)
+                                }
                                 recordOutcomeAndContinue(
                                     goal, history,
-                                    if (ok) "Tapped point $target (moves=$movesPlayed)" else "Could not parse tap point $target",
-                                    ok, if (fullMatch) 750 else 700
+                                    if (ok) "Long pressed \"$target\"" else "Failed to long press \"$target\"",
+                                    ok, 800
                                 )
                             }
                             "tap" -> {
@@ -454,7 +520,7 @@ class AutonomousTaskRunner(
                                     } else {
                                         executeTap(goal, history, target, reasoning, service)
                                     }
-                                } else if (isSensitiveTarget(target) && !fullMatch) {
+                                } else if (isHighRiskAction(goal, action, target) && !fullMatch) {
                                     onStatusUpdate("Waiting for confirmation · $target")
                                     onConfirmationRequired(action, target) {
                                         if (!cancelled && !finished) executeTap(goal, history, target, reasoning, service)
@@ -465,7 +531,7 @@ class AutonomousTaskRunner(
                                 }
                             }
                             "type" -> {
-                                if (isSensitiveTarget(target) && !fullMatch) {
+                                if (isHighRiskAction(goal, action, target) && !fullMatch) {
                                     onStatusUpdate("Waiting for confirmation before entering sensitive text")
                                     onConfirmationRequired(action, "the requested text") {
                                         if (!cancelled && !finished) executeType(goal, history, target, reasoning, service)
@@ -484,10 +550,40 @@ class AutonomousTaskRunner(
                                 val ok = service.scrollUp()
                                 recordOutcomeAndContinue(goal, history, "Scrolled up${if (!ok) " but rejected" else ""}", ok, 700)
                             }
+                            "scroll_left" -> {
+                                onStatusUpdate("Swiping left")
+                                val ok = service.scrollLeft()
+                                recordOutcomeAndContinue(goal, history, "Scrolled left", ok, 700)
+                            }
+                            "scroll_right" -> {
+                                onStatusUpdate("Swiping right")
+                                val ok = service.scrollRight()
+                                recordOutcomeAndContinue(goal, history, "Scrolled right", ok, 700)
+                            }
                             "back" -> {
                                 onStatusUpdate("Going back")
                                 val ok = service.goBack()
                                 recordOutcomeAndContinue(goal, history, "Went back${if (!ok) " but rejected" else ""}", ok, 700)
+                            }
+                            "home" -> {
+                                onStatusUpdate("Going Home")
+                                val ok = service.goHome()
+                                recordOutcomeAndContinue(goal, history, "Pressed Home", ok, 700)
+                            }
+                            "recents" -> {
+                                onStatusUpdate("Opening Recents")
+                                val ok = service.openRecents()
+                                recordOutcomeAndContinue(goal, history, "Opened Recents", ok, 700)
+                            }
+                            "notifications" -> {
+                                onStatusUpdate("Opening Notifications")
+                                val ok = service.openNotifications()
+                                recordOutcomeAndContinue(goal, history, "Opened Notifications", ok, 700)
+                            }
+                            "quick_settings" -> {
+                                onStatusUpdate("Opening Quick Settings")
+                                val ok = service.openQuickSettings()
+                                recordOutcomeAndContinue(goal, history, "Opened Quick Settings", ok, 700)
                             }
                             "verify", "observe" -> {
                                 onStatusUpdate("Verifying")
@@ -554,23 +650,82 @@ class AutonomousTaskRunner(
         })
     }
 
-    private fun tapNormalized(service: HmlAccessibilityService, target: String): Boolean {
-        val parts = target.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
-        val x = parts.getOrNull(0)?.toFloatOrNull() ?: return false
-        val y = parts.getOrNull(1)?.toFloatOrNull() ?: return false
-        val metrics = service.resources.displayMetrics
-        val ax = if (x in 0f..1.5f) x * metrics.widthPixels else x
-        val ay = if (y in 0f..1.5f) y * metrics.heightPixels else y
-        return service.performTapAt(ax, ay)
+    private fun parsePoint(raw: String): Pair<Float, Float>? {
+        val parts = raw.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.size != 2) return null
+        val x = parts[0].toFloatOrNull() ?: return null
+        val y = parts[1].toFloatOrNull() ?: return null
+        return x to y
     }
 
-    private fun swipeNormalized(service: HmlAccessibilityService, target: String): Boolean {
+    private fun parsePoints(raw: String): List<Pair<Float, Float>> {
+        val chunks = raw.split("->", "|", ";").map { it.trim() }.filter { it.isNotEmpty() }
+        val parsed = mutableListOf<Pair<Float, Float>>()
+        if (chunks.size > 1) {
+            for (c in chunks) {
+                val nums = c.split(',', ' ').map { it.trim() }.filter { it.isNotEmpty() }
+                val x = nums.getOrNull(0)?.toFloatOrNull()
+                val y = nums.getOrNull(1)?.toFloatOrNull()
+                if (x != null && y != null) parsed.add(x to y)
+            }
+            if (parsed.isNotEmpty()) return parsed
+        }
+        val flat = raw.split(',', ' ').map { it.trim() }.filter { it.isNotEmpty() }
+            .mapNotNull { it.toFloatOrNull() }
+        var i = 0
+        while (i + 1 < flat.size) {
+            parsed.add(flat[i] to flat[i + 1])
+            i += 2
+        }
+        return parsed
+    }
+
+    private fun tapSequenceNormalized(
+        service: HmlAccessibilityService,
+        target: String,
+        onDone: (Boolean, Int) -> Unit
+    ) {
+        val points = parsePoints(target)
+        if (points.isEmpty()) {
+            onDone(false, 0)
+            return
+        }
+        val metrics = service.resources.displayMetrics
+        fun tapOne(idx: Int, anyOk: Boolean) {
+            if (cancelled || finished) return
+            if (idx >= points.size) {
+                onDone(anyOk, points.size)
+                return
+            }
+            val (rx, ry) = points[idx]
+            val ax = if (rx in 0f..1.5f) rx * metrics.widthPixels else rx
+            val ay = if (ry in 0f..1.5f) ry * metrics.heightPixels else ry
+            val ok = service.performTapAt(ax, ay)
+            if (idx + 1 < points.size) {
+                mainHandler.postDelayed({ tapOne(idx + 1, anyOk || ok) }, 240L)
+            } else {
+                onDone(anyOk || ok, points.size)
+            }
+        }
+        tapOne(0, false)
+    }
+
+    private fun longPressNormalized(service: HmlAccessibilityService, target: String): Boolean {
+        val pt = parsePoint(target) ?: return false
+        val metrics = service.resources.displayMetrics
+        val ax = if (pt.first in 0f..1.5f) pt.first * metrics.widthPixels else pt.first
+        val ay = if (pt.second in 0f..1.5f) pt.second * metrics.heightPixels else pt.second
+        return service.performLongPressAt(ax, ay)
+    }
+
+    private fun swipeNormalized(service: HmlAccessibilityService, target: String, defaultDuration: Long = 350L): Boolean {
         val parts = target.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
         if (parts.size < 4) return false
         val x1 = parts[0].toFloatOrNull() ?: return false
         val y1 = parts[1].toFloatOrNull() ?: return false
         val x2 = parts[2].toFloatOrNull() ?: return false
         val y2 = parts[3].toFloatOrNull() ?: return false
+        val duration = parts.getOrNull(4)?.toLongOrNull()?.coerceIn(120L, 2000L) ?: defaultDuration
         val metrics = service.resources.displayMetrics
         fun map(v: Float, dim: Int) = if (v in 0f..1.5f) v * dim else v
         return service.performSwipe(
@@ -578,7 +733,7 @@ class AutonomousTaskRunner(
             map(y1, metrics.heightPixels),
             map(x2, metrics.widthPixels),
             map(y2, metrics.heightPixels),
-            350
+            duration
         )
     }
 
@@ -596,7 +751,7 @@ class AutonomousTaskRunner(
         val g = goal.lowercase()
         return g.contains("chess") || g.contains("checkmate") || g.contains("keep playing") ||
             g.contains("lichess") || g.contains("carrom") || g.contains("ludo") ||
-            (g.contains("play") && g.contains("match")) ||
+            (g.contains("play") && (g.contains("match") || g.contains("instead of me"))) ||
             g.contains("play the game") || g.contains("finish the game")
     }
 
@@ -607,12 +762,13 @@ class AutonomousTaskRunner(
             "finish the match", "finish the game", "play until the end",
             "play the whole", "play a full", "full game", "entire game",
             "complete the game", "win the match", "win the game",
-            "play until", "keep playing until", "don't stop until"
+            "play until", "keep playing until", "don't stop until",
+            "instead of me", "take over the match", "beat the bot"
         )
         if (explicit.any { g.contains(it) }) return true
-        // "play chess" / "play a match of chess" defaults to full match intent
+        // "play chess" / "play the chess match" defaults to full match intent
         if ((g.contains("chess") || g.contains("lichess")) &&
-            (g.contains("play") || g.contains("match") || g.contains("game"))
+            (g.contains("play") || g.contains("match") || g.contains("game") || g.contains("finish"))
         ) return true
         if (g.contains("play") && g.contains("match") &&
             (g.contains("chess") || g.contains("ludo") || g.contains("carrom") ||
@@ -651,14 +807,31 @@ class AutonomousTaskRunner(
         )
     }
 
-    private fun isSensitiveTarget(target: String): Boolean {
+    /**
+     * High-risk irreversible actions (payments, deletes, purchases, uninstalls, resigning)
+     * always pause for confirmation. Actions the user explicitly asked for ("send", "wish",
+     * "message", "call", "post", "reply") run directly without interrupting.
+     */
+    private fun isHighRiskAction(goal: String, action: String, target: String): Boolean {
         val t = target.lowercase()
-        val sensitive = listOf(
-            "send", "submit", "post", "publish", "delete", "remove", "buy",
-            "purchase", "pay", "transfer", "call", "confirm", "place order",
-            "accept", "allow", "block", "report", "resign", "forfeit", "surrender"
+        val alwaysRisky = listOf(
+            "delete", "remove", "erase", "uninstall", "reset", "buy",
+            "purchase", "pay", "transfer", "place order", "checkout", "subscribe",
+            "send money", "confirm payment", "block", "report", "resign", "forfeit", "surrender"
         )
-        return sensitive.any { t.contains(it) }
+        if (alwaysRisky.any { t.contains(it) }) return true
+
+        val userDirected = listOf("send", "submit", "post", "publish", "call", "confirm")
+        if (userDirected.any { t.contains(it) }) {
+            val g = goal.lowercase()
+            val explicitSendOrCall = listOf(
+                "send ", "wish ", "message ", "dm ", "text ", "tell ", "reply ",
+                "congratulate ", "greet ", "post ", "comment ", "call ", "dial ", "ring ",
+                "instead of me", "for me"
+            ).any { g.contains(it) }
+            return !explicitSendOrCall
+        }
+        return false
     }
 
     private fun finishOnce(message: String) {
